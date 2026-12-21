@@ -815,8 +815,10 @@ pub struct OpenInApp {
     pub id: String,
     /// Its display name.
     pub name: String,
+    /// Its icon.
+    pub icon: Option<ImageId>,
 }
-impl_record!(OpenInApp, ["id", "name"], [], ["icon"]);
+impl_record!(OpenInApp, ["id", "name", "icon"], [], []);
 
 /// A diff's size.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1072,6 +1074,19 @@ pub struct ImageState {
 }
 impl_record!(ImageState, ["status", "width", "height", "error"], [], []);
 
+/// A cross-process GPU surface from `Images.CreateNativeSurface`. Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSurfaceInfo {
+    /// Image handle to render in `ui.surface` and free with `Images.Release`.
+    pub id: ImageId,
+    /// Local IPC endpoint (`AF_UNIX` socket path on Linux).
+    pub endpoint: String,
+    /// Per-surface hex secret the producer must send first in `{"type":"auth","token":...}`.
+    pub token: String,
+}
+impl_record!(NativeSurfaceInfo, ["id", "endpoint", "token"], [], []);
+
 /// Initial playback options for `Video.Open`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1115,16 +1130,3 @@ pub struct VideoState {
     pub error: Option<String>,
 }
 impl_record!(VideoState, ["status", "playing", "muted", "loop", "volume", "rate", "time", "duration", "width", "height", "error"], [], []);
-
-/// A snapshot of the current clip from `Audio.Position`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioPosition {
-    /// Playback position in seconds.
-    pub time: f64,
-    /// Clip length in seconds, or 0 until known.
-    pub duration: f64,
-    /// Playback speed multiplier, including while paused.
-    pub rate: f64,
-}
-impl_record!(AudioPosition, ["time", "duration", "rate"], [], []);

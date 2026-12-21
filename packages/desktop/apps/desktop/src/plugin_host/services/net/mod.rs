@@ -31,7 +31,7 @@ pub(super) fn open_in_apps() -> JsResult<Vec<spec::OpenInApp>> {
         Ok(host
             .open_in_apps()
             .into_iter()
-            .map(|(id, name)| spec::OpenInApp { id: id.to_owned(), name: name.to_owned() })
+            .map(|(id, name)| spec::OpenInApp { id: id.to_owned(), name: name.to_owned(), icon: None })
             .collect())
     })
 }

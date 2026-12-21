@@ -314,7 +314,7 @@ impl ServiceName {
             Self::Power => &["KeepAwake"],
             Self::Qr => &["Encode"],
             Self::Askpass => &["Listen"],
-            Self::Images => &["Load", "LoadWorkspace", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "UpdateRgbaRect", "UpdateEncodedAsync", "Release"],
+            Self::Images => &["Load", "LoadWorkspace", "State", "VideoFailed", "FromEncoded", "FromSvg", "FromRgba", "CreateSurface", "UpdateRgba", "UpdateRgbaRect", "UpdateEncodedAsync", "CreateNativeSurface", "Release"],
             Self::Video => &["Open", "Play", "Pause", "Seek", "SetRate", "SetMuted", "SetVolume", "SetLoop", "State", "Release", "Changed"],
             Self::Audio => &["SpeakAsync", "StopSpeaking", "VoicesAsync", "PlayFileAsync", "PlayBytesAsync", "Pause", "Resume", "Stop", "SetVolume", "Position", "Seek", "SetRate", "ListInputDevicesAsync", "StartCaptureAsync"],
             Self::I18n => &["T", "Has", "Locale", "Direction", "Plural", "Number", "Date", "RelativeTime", "RelativeDay", "List", "Changed"],

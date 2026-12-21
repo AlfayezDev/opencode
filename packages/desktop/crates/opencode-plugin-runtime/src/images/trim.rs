@@ -41,7 +41,7 @@ impl Images {
         let mut owned: Vec<(u32, u64, usize)> = self
             .map
             .iter()
-            .filter(|(_, e)| e.plugin == plugin && e.vm.is_some() && e.source_key.is_none() && !matches!(e.load, Load::Surface { .. }))
+            .filter(|(_, e)| e.plugin == plugin && e.vm.is_some() && e.source_key.is_none() && !matches!(e.load, Load::Surface { .. } | Load::Native { .. }))
             .map(|(&id, e)| {
                 let sz = match &e.load {
                     Load::Loaded { size: [w, h], bytes, .. } => rgba_bytes(*w, *h).max(bytes.len()),
@@ -263,6 +263,8 @@ impl Images {
                     total = total.saturating_add(arc_bytes(bytes));
                 }
                 Load::Failed(msg) => total = total.saturating_add(msg.capacity()),
+                // GPU textures for `Surface` and `Native` live in Rune's surface table; count `Native` endpoint metadata.
+                Load::Native { endpoint, .. } => total = total.saturating_add(endpoint.retained_bytes()),
                 Load::Fetching | Load::Surface { .. } => {}
             }
         }

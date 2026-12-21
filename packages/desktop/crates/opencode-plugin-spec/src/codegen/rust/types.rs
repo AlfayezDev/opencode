@@ -29,11 +29,15 @@ pub fn field(c: &Contract, ty: &str) -> Result<RustField, String> {
         let rust = data(c, value)?;
         return Ok(RustField::DataOrCallback(if optional { format!("Option<{rust}>") } else { rust }));
     }
-    if is_handle(c, inner) {
+    if is_handle(c, inner) && !is_rust_u32_opaque(c, inner) {
         return Ok(RustField::Handle);
     }
     let rust = data(c, inner)?;
     Ok(RustField::Data(if optional { format!("Option<{rust}>") } else { rust }))
+}
+
+fn is_rust_u32_opaque(c: &Contract, name: &str) -> bool {
+    c.type_def(name).is_some_and(|t| t.rust && t.kind == TypeKind::Opaque && t.rust_repr.as_deref() == Some("u32"))
 }
 
 fn is_handle(c: &Contract, name: &str) -> bool {
@@ -67,7 +71,7 @@ fn data(c: &Contract, ty: &str) -> Result<String, String> {
         "Color" => "ColorSpec".to_owned(),
         name => match (c.enum_def(name), c.type_def(name)) {
             (Some(e), _) if e.rust => name.to_owned(),
-            (_, Some(t)) if t.rust && t.kind == TypeKind::Record => name.to_owned(),
+            (_, Some(t)) if t.rust && (t.kind == TypeKind::Record || is_rust_u32_opaque(c, name)) => name.to_owned(),
             _ => return Err(format!("no Rust type for `{ty}`: mark it `rust` or keep it out of Rust records")),
         },
     })

@@ -633,6 +633,7 @@ Images for `ui.image`: loaded from a source or handed over, decoded off the UI t
 | `.UpdateRgba` | `(image: ImageId, pixels: Uint8Array \| string, width: number, height: number) => boolean` | Updates an existing RGBA image or surface in place without allocating a new ID, uploading the new frame on the next tick. Returns true on success. Since 1.14. |
 | `.UpdateRgbaRect` | `(image: ImageId, x: number, y: number, width: number, height: number, bytes: Uint8Array \| string) => boolean` | Patches a sub-rectangle `[x, y, width, height]` of RGBA8 bytes into an existing surface by copying and resubmitting the updated full frame (not a partial GPU upload). Returns `false` without mutating the surface when bounds overflow or existing pixel readback is unavailable. Since 1.22. |
 | `.UpdateEncodedAsync` | `(image: ImageId, bytes: Uint8Array \| string) => Promise<boolean>` | Decodes encoded PNG/JPEG/WebP/GIF image bytes off the UI thread and uploads the RGBA8 frame into existing surface `image`. Async (`Promise`). Since 1.22. |
+| `.CreateNativeSurface` | `() => NativeSurfaceInfo \| null` | Allocates a cross-process GPU surface bound to a local authenticated IPC endpoint (Linux DMA-BUF; returns `null` on unsupported platforms). Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`. Since 1.23. Requires capability: `"process"`. Desktop only. |
 | `.Release` | `(image: ImageId) => void` | Frees an image once nothing draws it. |
 
 ### Video
@@ -2623,15 +2624,16 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 
 ### UiSurfaceProps
 
-`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` streams, simulators, VNC clients, and custom canvases.
+`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` / `Images.CreateNativeSurface` streams, simulators, VNC clients, and custom canvases.
 
 Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 | Field | Type | Description |
 |---|---|---|
-| `image` | `ImageId \| undefined` | An image or live surface ID from `Images` (`CreateSurface`, `FromRgba`, `Load`). Since 1.14. |
+| `image` | `ImageId \| undefined` | An image or live surface ID from `Images` (`CreateSurface`, `CreateNativeSurface`, `FromRgba`, `Load`). Since 1.14. |
 | `src` | `string \| undefined` | Instead of `image`: a source loaded via `Images.Load`. Since 1.14. |
 | `fit` | `ImageFit \| undefined` | How the surface fills its box: `contain`, `cover`, or `fill`. Since 1.14. |
+| `unscaled` | `boolean \| undefined` | Draw at one texel per device pixel anchored top-left instead of scaling with `fit`, matching physical pixel dimensions from native layout events. Since 1.23. |
 | `radius` | `number \| undefined` | Corner radius. Since 1.14. |
 | `placeholder` | `Color \| undefined` | Background fill shown while empty or through transparent pixels. Since 1.14. |
 | `focusable` | `boolean \| undefined` | Allows the surface to take keyboard focus (also enabled automatically when `onKeyDown` or `onKeyUp` is set). Since 1.14. |
@@ -4367,6 +4369,16 @@ Where an image stands, from `Images.State`.
 | `width` | `number \| undefined` | Its width in pixels, once loaded. |
 | `height` | `number \| undefined` | Its height in pixels, once loaded. |
 | `error` | `string \| undefined` | Why it failed. |
+
+### NativeSurfaceInfo
+
+A cross-process GPU surface from `Images.CreateNativeSurface`. Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `ImageId` | Image handle to render in `ui.surface` and free with `Images.Release`. Since 1.23. |
+| `endpoint` | `string` | Local IPC endpoint (`AF_UNIX` socket path on Linux). Since 1.23. |
+| `token` | `string` | Per-surface hex secret the producer must send first in `{"type":"auth","token":...}`. Since 1.23. |
 
 ### VideoOpenOptions
 

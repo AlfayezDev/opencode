@@ -3028,7 +3028,7 @@ interface UiCanvasProps {
     onPointerUp?: UiHandler;
 }
 
-/** `ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` streams, simulators, VNC clients, and custom canvases. */
+/** `ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` / `Images.CreateNativeSurface` streams, simulators, VNC clients, and custom canvases. */
 interface UiSurfaceProps {
     /** Identity among siblings across renders, and the anchor key for popovers and menus. */
     key?: string;
@@ -3101,7 +3101,7 @@ interface UiSurfaceProps {
      */
     cursor?: "default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out";
     /**
-     * An image or live surface ID from `Images` (`CreateSurface`, `FromRgba`, `Load`).
+     * An image or live surface ID from `Images` (`CreateSurface`, `CreateNativeSurface`, `FromRgba`, `Load`).
      * @since 1.14
      */
     image?: ImageId;
@@ -3115,6 +3115,11 @@ interface UiSurfaceProps {
      * @since 1.14
      */
     fit?: ImageFit;
+    /**
+     * Draw at one texel per device pixel anchored top-left instead of scaling with `fit`, matching physical pixel dimensions from native layout events.
+     * @since 1.23
+     */
+    unscaled?: boolean;
     /**
      * Corner radius.
      * @since 1.14
@@ -9328,6 +9333,25 @@ interface ImageState {
     error?: string;
 }
 
+/** A cross-process GPU surface from `Images.CreateNativeSurface`. Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`. */
+interface NativeSurfaceInfo {
+    /**
+     * Image handle to render in `ui.surface` and free with `Images.Release`.
+     * @since 1.23
+     */
+    id: ImageId;
+    /**
+     * Local IPC endpoint (`AF_UNIX` socket path on Linux).
+     * @since 1.23
+     */
+    endpoint: string;
+    /**
+     * Per-surface hex secret the producer must send first in `{"type":"auth","token":...}`.
+     * @since 1.23
+     */
+    token: string;
+}
+
 /** Initial playback options for `Video.Open`. */
 interface VideoOpenOptions {
     /**
@@ -13331,6 +13355,13 @@ interface ImagesService {
      * @since 1.22
      */
     UpdateEncodedAsync(image: ImageId, bytes: Uint8Array | string): Promise<boolean>;
+    /**
+     * Allocates a cross-process GPU surface bound to a local authenticated IPC endpoint (Linux DMA-BUF; returns `null` on unsupported platforms). Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`.
+     * @capability process
+     * @platform desktop
+     * @since 1.23
+     */
+    CreateNativeSurface(): NativeSurfaceInfo | null;
     /** Frees an image once nothing draws it. */
     Release(image: ImageId): void;
 }

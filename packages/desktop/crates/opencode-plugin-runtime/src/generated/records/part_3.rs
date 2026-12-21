@@ -13,6 +13,55 @@ use rune_psychoscript::{Data, JsError, JsResult};
 use crate::bindings::{EncodeData, EncodeVal};
 use crate::js::record;
 
+/// Static property keys for `ProcessOutput` (zero dynamic key interning).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod process_output {
+    use rune_psychoscript::bridge::Key;
+    pub const KEY_OK: Key = Key::new("ok");
+    pub const KEY_CODE: Key = Key::new("code");
+    pub const KEY_STDOUT: Key = Key::new("stdout");
+    pub const KEY_STDERR: Key = Key::new("stderr");
+    pub const KEY_ERROR: Key = Key::new("error");
+    pub const KEY_TIMED_OUT: Key = Key::new("timedOut");
+    pub const KEY_STDOUT_BYTES: Key = Key::new("stdoutBytes");
+    pub const KEY_STDERR_BYTES: Key = Key::new("stderrBytes");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EncodeData for spec::ProcessOutput {
+    fn encode_data(self) -> Data {
+        let mut out = BTreeMap::new();
+        out.insert(process_output::KEY_OK.as_str().to_owned(), self.ok.encode_data());
+        if let Some(v) = self.code { out.insert(process_output::KEY_CODE.as_str().to_owned(), v.encode_data()); }
+        out.insert(process_output::KEY_STDOUT.as_str().to_owned(), self.stdout.encode_data());
+        out.insert(process_output::KEY_STDERR.as_str().to_owned(), self.stderr.encode_data());
+        if let Some(v) = self.error { out.insert(process_output::KEY_ERROR.as_str().to_owned(), v.encode_data()); }
+        out.insert(process_output::KEY_TIMED_OUT.as_str().to_owned(), self.timed_out.encode_data());
+        Data::Map(out)
+    }
+}
+
+/// Static property keys for `QrCode` (zero dynamic key interning).
+pub mod qr_code {
+    use rune_psychoscript::bridge::Key;
+    pub const KEY_SIZE: Key = Key::new("size");
+    pub const KEY_MODULES: Key = Key::new("modules");
+    pub const KEY_ICON: Key = Key::new("icon");
+}
+
+impl EncodeVal for spec::QrCode {
+    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
+        let v_size = self.size.encode_val(ctx);
+        let v_modules = self.modules.encode_val(ctx);
+        let v_icon = self.icon.encode_val(ctx);
+        record(ctx, 3, |out| {
+            out.key_val(qr_code::KEY_SIZE, v_size);
+            out.key_val(qr_code::KEY_MODULES, v_modules);
+            out.key_val(qr_code::KEY_ICON, v_icon);
+        })
+    }
+}
+
 /// Static property keys for `ReadResult` (zero dynamic key interning).
 pub mod read_result {
     use rune_psychoscript::bridge::Key;
@@ -374,62 +423,5 @@ impl EncodeData for spec::StatResult {
         out.insert(stat_result::KEY_SIZE.as_str().to_owned(), self.size.encode_data());
         out.insert(stat_result::KEY_MODIFIED.as_str().to_owned(), self.modified.encode_data());
         Data::Map(out)
-    }
-}
-
-/// Static property keys for `TabInfo` (zero dynamic key interning).
-pub mod tab_info {
-    use rune_psychoscript::bridge::Key;
-    pub const KEY_ID: Key = Key::new("id");
-    pub const KEY_KIND: Key = Key::new("kind");
-    pub const KEY_TITLE: Key = Key::new("title");
-    pub const KEY_SERVER: Key = Key::new("server");
-    pub const KEY_DIRECTORY: Key = Key::new("directory");
-    pub const KEY_SESSION_ID: Key = Key::new("sessionId");
-    pub const KEY_ACTIVE: Key = Key::new("active");
-}
-
-impl EncodeVal for spec::TabInfo {
-    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
-        let v_id = self.id.encode_val(ctx);
-        let v_kind = self.kind.encode_val(ctx);
-        let v_title = self.title.encode_val(ctx);
-        let v_server = self.server.encode_val(ctx);
-        let v_directory = self.directory.encode_val(ctx);
-        let v_session_id = self.session_id.map(|v| v.encode_val(ctx));
-        let v_active = self.active.encode_val(ctx);
-        record(ctx, 7, |out| {
-            out.key_val(tab_info::KEY_ID, v_id);
-            out.key_val(tab_info::KEY_KIND, v_kind);
-            out.key_val(tab_info::KEY_TITLE, v_title);
-            out.key_val(tab_info::KEY_SERVER, v_server);
-            out.key_val(tab_info::KEY_DIRECTORY, v_directory);
-            if let Some(v) = v_session_id { out.key_val(tab_info::KEY_SESSION_ID, v); }
-            out.key_val(tab_info::KEY_ACTIVE, v_active);
-        })
-    }
-}
-
-/// Static property keys for `TerminalInfo` (zero dynamic key interning).
-pub mod terminal_info {
-    use rune_psychoscript::bridge::Key;
-    pub const KEY_ID: Key = Key::new("id");
-    pub const KEY_TITLE: Key = Key::new("title");
-    pub const KEY_NUMBER: Key = Key::new("number");
-    pub const KEY_HIDDEN: Key = Key::new("hidden");
-}
-
-impl EncodeVal for spec::TerminalInfo {
-    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
-        let v_id = self.id.encode_val(ctx);
-        let v_title = self.title.encode_val(ctx);
-        let v_number = self.number.encode_val(ctx);
-        let v_hidden = self.hidden.encode_val(ctx);
-        record(ctx, 4, |out| {
-            out.key_val(terminal_info::KEY_ID, v_id);
-            out.key_val(terminal_info::KEY_TITLE, v_title);
-            out.key_val(terminal_info::KEY_NUMBER, v_number);
-            out.key_val(terminal_info::KEY_HIDDEN, v_hidden);
-        })
     }
 }
