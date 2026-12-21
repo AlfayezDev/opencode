@@ -563,6 +563,7 @@ pub static IMAGES_SERVICE: ServiceSpec = ServiceSpec {
         MethodSpec { name: "UpdateRgba", yields: false, halves: &[], params: &[ParamSpec { name: "image", ty: "ImageId", optional: false }, ParamSpec { name: "pixels", ty: "buffer | string", optional: false }, ParamSpec { name: "width", ty: "integer", optional: false }, ParamSpec { name: "height", ty: "integer", optional: false }], ret: "boolean" },
         MethodSpec { name: "UpdateRgbaRect", yields: false, halves: &[], params: &[ParamSpec { name: "image", ty: "ImageId", optional: false }, ParamSpec { name: "x", ty: "integer", optional: false }, ParamSpec { name: "y", ty: "integer", optional: false }, ParamSpec { name: "width", ty: "integer", optional: false }, ParamSpec { name: "height", ty: "integer", optional: false }, ParamSpec { name: "bytes", ty: "buffer | string", optional: false }], ret: "boolean" },
         MethodSpec { name: "UpdateEncodedAsync", yields: true, halves: &[], params: &[ParamSpec { name: "image", ty: "ImageId", optional: false }, ParamSpec { name: "bytes", ty: "buffer | string", optional: false }], ret: "boolean" },
+        MethodSpec { name: "CreateNativeSurface", yields: false, halves: &[], params: &[], ret: "NativeSurfaceInfo?" },
         MethodSpec { name: "Release", yields: false, halves: &[], params: &[ParamSpec { name: "image", ty: "ImageId", optional: false }], ret: "()" },
     ],
     signals: &[],

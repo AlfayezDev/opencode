@@ -1,6 +1,6 @@
 {
   "$comment": "The OpenCode plugin contract: the single source of truth for TypeScript plugin declarations (plugins/opencode.d.ts), plugin.toml schema, API docs and the host's Rust decoders. Edit this file, then run `cargo run -p opencode-plugin-spec -- --write`. Type strings use the canonical contract DSL; `integer` is a whole number (JS `number`), `buffer` maps to `Uint8Array`, and `*Async` methods return `Promise<T>`.",
-  "contract": "1.22",
+  "contract": "1.23",
   "versioning": {
     "format": "MAJOR.MINOR",
     "rules": [
@@ -1047,10 +1047,11 @@
       { "name": "onPointerUp", "type": "UiHandler?", "since": "1.22", "doc": "Fires on pointer release with normalized coordinates." },
       { "name": "onScroll", "type": "UiHandler?", "since": "1.22", "doc": "Fires on wheel scroll with `{ x, y, nx, ny, inside, dx, dy, precise, ... }`." }
     ] },
-    { "name": "UiSurfaceProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` streams, simulators, VNC clients, and custom canvases.", "fields": [
-      { "name": "image", "type": "ImageId?", "since": "1.14", "doc": "An image or live surface ID from `Images` (`CreateSurface`, `FromRgba`, `Load`)." },
+    { "name": "UiSurfaceProps", "kind": "record", "extends": ["UiLayoutProps"], "doc": "`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images.UpdateRgba` / `Images.CreateNativeSurface` streams, simulators, VNC clients, and custom canvases.", "fields": [
+      { "name": "image", "type": "ImageId?", "since": "1.14", "doc": "An image or live surface ID from `Images` (`CreateSurface`, `CreateNativeSurface`, `FromRgba`, `Load`)." },
       { "name": "src", "type": "string?", "since": "1.14", "doc": "Instead of `image`: a source loaded via `Images.Load`." },
       { "name": "fit", "type": "ImageFit?", "since": "1.14", "doc": "How the surface fills its box: `contain`, `cover`, or `fill`." },
+      { "name": "unscaled", "type": "boolean?", "since": "1.23", "doc": "Draw at one texel per device pixel anchored top-left instead of scaling with `fit`, matching physical pixel dimensions from native layout events." },
       { "name": "radius", "type": "number?", "since": "1.14", "doc": "Corner radius." },
       { "name": "placeholder", "type": "Color?", "since": "1.14", "doc": "Background fill shown while empty or through transparent pixels." },
       { "name": "focusable", "type": "boolean?", "since": "1.14", "doc": "Allows the surface to take keyboard focus (also enabled automatically when `onKeyDown` or `onKeyUp` is set)." },
@@ -2047,6 +2048,11 @@
       { "name": "width", "type": "number?", "doc": "Its width in pixels, once loaded." },
       { "name": "height", "type": "number?", "doc": "Its height in pixels, once loaded." },
       { "name": "error", "type": "string?", "doc": "Why it failed." }
+    ] },
+    { "name": "NativeSurfaceInfo", "kind": "record", "rust": true, "doc": "A cross-process GPU surface from `Images.CreateNativeSurface`. Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`.", "fields": [
+      { "name": "id", "type": "ImageId", "since": "1.23", "doc": "Image handle to render in `ui.surface` and free with `Images.Release`." },
+      { "name": "endpoint", "type": "string", "since": "1.23", "doc": "Local IPC endpoint (`AF_UNIX` socket path on Linux)." },
+      { "name": "token", "type": "string", "since": "1.23", "doc": "Per-surface hex secret the producer must send first in `{\"type\":\"auth\",\"token\":...}`." }
     ] },
     { "name": "VideoOpenOptions", "kind": "record", "rust": true, "fieldDecode": true, "doc": "Initial playback options for `Video.Open`.", "fields": [
       { "name": "playing", "type": "boolean?", "since": "1.14", "doc": "Start playing immediately. Defaults to false." },
@@ -3336,6 +3342,7 @@
       { "name": "UpdateRgba", "kind": "method", "since": "1.14", "sig": "(image: ImageId, pixels: buffer | string, width: integer, height: integer) -> boolean", "doc": "Updates an existing RGBA image or surface in place without allocating a new ID, uploading the new frame on the next tick. Returns true on success." },
       { "name": "UpdateRgbaRect", "kind": "method", "since": "1.22", "sig": "(image: ImageId, x: integer, y: integer, width: integer, height: integer, bytes: buffer | string) -> boolean", "doc": "Patches a sub-rectangle `[x, y, width, height]` of RGBA8 bytes into an existing surface by copying and resubmitting the updated full frame (not a partial GPU upload). Returns `false` without mutating the surface when bounds overflow or existing pixel readback is unavailable." },
       { "name": "UpdateEncodedAsync", "kind": "method", "since": "1.22", "yields": true, "sig": "(image: ImageId, bytes: buffer | string) -> boolean", "doc": "Decodes encoded PNG/JPEG/WebP/GIF image bytes off the UI thread and uploads the RGBA8 frame into existing surface `image`." },
+      { "name": "CreateNativeSurface", "kind": "method", "since": "1.23", "platforms": ["desktop"], "capability": "process", "sig": "() -> NativeSurfaceInfo?", "doc": "Allocates a cross-process GPU surface bound to a local authenticated IPC endpoint (Linux DMA-BUF; returns `null` on unsupported platforms). Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`." },
       { "name": "Release", "kind": "method", "sig": "(image: ImageId) -> ()", "doc": "Frees an image once nothing draws it." }
     ] },
     { "name": "Video", "halves": ["window"], "rust": true, "since": "1.14", "doc": "Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads.", "members": [

@@ -18,6 +18,7 @@ pub(super) enum FitMode {
     Contain,
     Cover,
     Fill,
+    Unscaled(f32),
 }
 
 /// Computes `(nx, ny, inside)` against the fitted image content rect inside a `[w, h]` box.
@@ -27,6 +28,9 @@ fn map_content_coords(x: f32, y: f32, w: f32, h: f32, image_size: Option<[u32; 2
     }
     let (ox, oy, dw, dh) = match (fit, image_size) {
         (FitMode::Fill, _) | (_, None) => (0.0, 0.0, w, h),
+        (FitMode::Unscaled(scale), Some([iw, ih])) if scale.is_finite() && scale > 0.0 && iw > 0 && ih > 0 => {
+            (0.0, 0.0, iw as f32 / scale, ih as f32 / scale)
+        }
         (FitMode::Contain, Some([iw, ih])) if iw > 0 && ih > 0 => {
             let (iw, ih) = (iw as f32, ih as f32);
             let scale = (w / iw).min(h / ih);
@@ -205,7 +209,8 @@ fn key_fields(kind: &'static str, ev: &KeyEvent) -> Vec<(&'static str, Data)> {
 }
 
 /// `ui.surface(props, fallback?)`: renders an `Images` handle (including live `UpdateRgba`
-/// surfaces) or `src` with interactive pointer, wheel scroll, and keyboard callbacks.
+/// or `CreateNativeSurface` streams) or `src` with interactive pointer, scroll, and keyboard
+/// callbacks.
 pub fn node(a: &mut NodeArgs) -> Result<El, String> {
     cx::with_app(|app| {
         let plugin = cx::rendering().ok_or("ui.surface draws only while a plugin renders")?;
@@ -215,7 +220,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             (None, None) => None,
         };
 
-        let (pixels, image_size) = if let Some(id) = id {
+        let (pixels, native_endpoint, image_size) = if let Some(id) = id {
             cx::read(Dep::Image(plugin.clone(), id));
             let mut images = app.plugins.shared.images.borrow_mut();
             let state = images.get(&plugin, id);
@@ -223,9 +228,13 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                 let mut fallback = std::mem::take(&mut a.children);
                 return Ok(if fallback.len() == 1 { fallback.remove(0) } else { el().children(fallback) });
             }
-            (state.and_then(Load::pixels).cloned(), state.and_then(Load::size))
+            (
+                state.and_then(Load::pixels).cloned(),
+                state.and_then(Load::native_endpoint).cloned(),
+                state.and_then(Load::size),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let fit_mode = match a.string("fit") {
@@ -233,10 +242,23 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             Some("fill") => FitMode::Fill,
             _ => FitMode::Contain,
         };
-        let draw = |pic: El, px: &rune::Pixels| match fit_mode {
-            FitMode::Cover => pic.pixels_fit(px, SurfaceFit::Fill),
-            FitMode::Fill => pic.pixels(px),
-            FitMode::Contain => pic.pixels_fit(px, SurfaceFit::Fit),
+        let unscaled = a.flag("unscaled");
+        let place = |pic: El| {
+            if unscaled { pic.surface_anchor(rune::Align::Start, rune::Align::Start).surface_unscaled(true) } else { pic }
+        };
+        let draw = |pic: El, px: &rune::Pixels| {
+            place(match (unscaled, fit_mode) {
+                (true, _) | (_, FitMode::Cover) => pic.pixels_fit(px, SurfaceFit::Fill),
+                (_, FitMode::Fill) => pic.pixels(px),
+                _ => pic.pixels_fit(px, SurfaceFit::Fit),
+            })
+        };
+        let draw_native = |pic: El, ns: &rune::NativeSurface| {
+            place(match (unscaled, fit_mode) {
+                (true, _) | (_, FitMode::Cover) => pic.native_surface(ns, SurfaceFit::Fill),
+                (_, FitMode::Fill) => pic.native_surface(ns, SurfaceFit::Stretch),
+                _ => pic.native_surface(ns, SurfaceFit::Fit),
+            })
         };
         let radius = a.number("radius").unwrap_or(0.0) as f32;
         let placeholder = a.color("placeholder");
@@ -259,12 +281,25 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
         if let Some(c) = placeholder {
             out = out.fill(c);
         }
-        if let Some(px) = &pixels {
+        if let Some(ep) = &native_endpoint {
+            let ns = ep.surface();
+            out = if placeholder.is_some() {
+                out.child(draw_native(el().key("surface-native").w_full().h_full().transition(Transition::none()), ns))
+            } else {
+                draw_native(out, ns)
+            };
+        } else if let Some(px) = &pixels {
             out = if placeholder.is_some() {
                 out.child(draw(el().key("surface-image").w_full().h_full().transition(Transition::none()), px))
             } else {
                 draw(out, px)
             };
+        }
+        if let Some(ep_layout) = native_endpoint.clone() {
+            out = out.on_layout_tx(move |_app: &mut App, rect: [f32; 4], tx: &mut Tx| {
+                ep_layout.notify_layout(rect, tx.scale());
+                tx.live_only();
+            });
         }
         if focusable {
             out = out.focusable(true);
@@ -275,6 +310,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
             let down_cb = on_down.clone();
             let move_cb = on_move.clone();
             let up_cb = on_up.clone();
+            let ep_drag = native_endpoint.clone();
             out = out
                 .pointer_buttons([
                     PointerButton::Secondary,
@@ -286,13 +322,15 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                 .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| {
                     let (btn, mask) = button_info(tx.button());
                     let mods = tx.mods();
+                    let live_size = ep_drag.as_ref().and_then(|e| e.size()).or(image_size);
+                    let fit = if unscaled { FitMode::Unscaled(tx.scale()) } else { fit_mode };
                     match d.phase {
                         Phase::Down => {
                             if let Some(cb) = &down_cb {
                                 cb.run(
                                     app,
                                     tx,
-                                    pointer_fields("pointer-down", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, mask, mods),
+                                    pointer_fields("pointer-down", d.x, d.y, d.w, d.h, live_size, fit, btn, mask, mods),
                                 );
                             }
                         }
@@ -301,7 +339,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                                 cb.run(
                                     app,
                                     tx,
-                                    pointer_fields("pointer-move", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, mask, mods),
+                                    pointer_fields("pointer-move", d.x, d.y, d.w, d.h, live_size, fit, btn, mask, mods),
                                 );
                             }
                         }
@@ -310,7 +348,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                                 cb.run(
                                     app,
                                     tx,
-                                    pointer_fields("pointer-up", d.x, d.y, d.w, d.h, image_size, fit_mode, btn, 0, mods),
+                                    pointer_fields("pointer-up", d.x, d.y, d.w, d.h, live_size, fit, btn, 0, mods),
                                 );
                             }
                         }
@@ -319,6 +357,7 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
         }
 
         if let Some(hover_move) = on_move {
+            let ep_hover = native_endpoint.clone();
             out = out.on_pointer_move_local(move |app: &mut App, ev: PointerEvent, tx: &mut Tx| {
                 // While dragging, `on_drag` already delivers the move with exact button state.
                 if has_drag && ev.pressing {
@@ -326,21 +365,26 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                     return;
                 }
                 let mods = tx.mods();
+                let live_size = ep_hover.as_ref().and_then(|e| e.size()).or(image_size);
+                let fit = if unscaled { FitMode::Unscaled(tx.scale()) } else { fit_mode };
                 hover_move.run(
                     app,
                     tx,
-                    pointer_fields("pointer-move", ev.x, ev.y, ev.w, ev.h, image_size, fit_mode, "none", 0, mods),
+                    pointer_fields("pointer-move", ev.x, ev.y, ev.w, ev.h, live_size, fit, "none", 0, mods),
                 );
             });
         }
 
         if let Some(scroll_cb) = on_scroll {
             let drawn = rune::Live::new([0.0_f32; 4]);
+            let ep_scroll = native_endpoint.clone();
             out = out
                 .drawn_rect_into(&drawn)
                 .on_wheel(move |app: &mut App, ev: WheelEvent, tx: &mut Tx| {
                     let [_, _, w, h] = drawn.get();
-                    scroll_cb.run(app, tx, scroll_fields(ev, [w, h], image_size, fit_mode));
+                    let live_size = ep_scroll.as_ref().and_then(|e| e.size()).or(image_size);
+                    let fit = if unscaled { FitMode::Unscaled(tx.scale()) } else { fit_mode };
+                    scroll_cb.run(app, tx, scroll_fields(ev, [w, h], live_size, fit));
                     true
                 });
         }

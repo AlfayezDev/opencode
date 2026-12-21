@@ -13,6 +13,46 @@ use rune_psychoscript::{Data, JsError, JsResult};
 use crate::bindings::{EncodeData, EncodeVal};
 use crate::js::record;
 
+/// Static property keys for `TerminalInfo` (zero dynamic key interning).
+pub mod terminal_info {
+    use rune_psychoscript::bridge::Key;
+    pub const KEY_ID: Key = Key::new("id");
+    pub const KEY_TITLE: Key = Key::new("title");
+    pub const KEY_NUMBER: Key = Key::new("number");
+    pub const KEY_HIDDEN: Key = Key::new("hidden");
+}
+
+impl EncodeVal for spec::TerminalInfo {
+    fn encode_val(self, ctx: &mut HostCtx<'_>) -> Val {
+        let v_id = self.id.encode_val(ctx);
+        let v_title = self.title.encode_val(ctx);
+        let v_number = self.number.encode_val(ctx);
+        let v_hidden = self.hidden.encode_val(ctx);
+        record(ctx, 4, |out| {
+            out.key_val(terminal_info::KEY_ID, v_id);
+            out.key_val(terminal_info::KEY_TITLE, v_title);
+            out.key_val(terminal_info::KEY_NUMBER, v_number);
+            out.key_val(terminal_info::KEY_HIDDEN, v_hidden);
+        })
+    }
+}
+
+/// Static property keys for `TerminalOpened` (zero dynamic key interning).
+pub mod terminal_opened {
+    use rune_psychoscript::bridge::Key;
+    pub const KEY_ID: Key = Key::new("id");
+    pub const KEY_PLACEMENT: Key = Key::new("placement");
+}
+
+impl EncodeData for spec::TerminalOpened {
+    fn encode_data(self) -> Data {
+        let mut out = BTreeMap::new();
+        if let Some(v) = self.id { out.insert(terminal_opened::KEY_ID.as_str().to_owned(), v.encode_data()); }
+        out.insert(terminal_opened::KEY_PLACEMENT.as_str().to_owned(), self.placement.encode_data());
+        Data::Map(out)
+    }
+}
+
 /// Static property keys for `ThemeInfo` (zero dynamic key interning).
 pub mod theme_info {
     use rune_psychoscript::bridge::Key;

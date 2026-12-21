@@ -76,6 +76,15 @@ impl binding::Service for ImagesHost {
                         error: None,
                     }
                 }
+                Some(Load::Native { endpoint, .. }) => {
+                    let size = endpoint.size();
+                    spec::ImageState {
+                        status: if size.is_some() { spec::ImageStatus::Loaded } else { spec::ImageStatus::Loading },
+                        width: size.map(|[w, _]| f64::from(w)),
+                        height: size.map(|[_, h]| f64::from(h)),
+                        error: None,
+                    }
+                }
                 Some(Load::Failed(why)) => spec::ImageState {
                     status: spec::ImageStatus::Failed,
                     width: None,
@@ -268,6 +277,33 @@ impl binding::Service for ImagesHost {
             );
             Ok(())
         })
+    }
+
+    fn create_native_surface(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+    ) -> JsResult<Encoded<Option<spec::NativeSurfaceInfo>>> {
+        self.vmx.half.require(spec::Capability::Process, "Images.CreateNativeSurface")?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None.into())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(tmp) = super::app_meta::plugin_temp_dir(&self.vmx.half.id).map(std::path::PathBuf::from) else {
+                return Ok(None.into());
+            };
+            let vm_id = Some(self.vmx.vm.get());
+            with_app("Images.CreateNativeSurface", |app| {
+                Ok(app
+                    .plugins
+                    .shared
+                    .images
+                    .borrow_mut()
+                    .create_native_surface(&self.vmx.half.id, vm_id, tmp)
+                    .into())
+            })
+        }
     }
 
     fn release(&self, _ctx: &mut HostCtx<'_>, image: spec::ImageId) -> JsResult<()> {

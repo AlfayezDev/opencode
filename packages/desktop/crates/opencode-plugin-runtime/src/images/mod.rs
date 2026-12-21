@@ -4,6 +4,7 @@
 //! steps it, so a render only reads it.
 
 pub mod load;
+pub mod native_surface;
 mod surface;
 mod trim;
 
@@ -46,6 +47,8 @@ const MAX_SURFACE_BYTES: usize = 64 << 20;
 const MAX_SURFACE_BYTES: usize = 8 << 20;
 /// Maximum live RGBA surfaces held concurrently by one plugin.
 const MAX_PLUGIN_SURFACES: usize = 64;
+/// Maximum live cross-process GPU surfaces held concurrently by one plugin (each owns an IPC listener thread).
+const MAX_PLUGIN_NATIVE_SURFACES: usize = 8;
 /// Maximum combined RGBA surface bytes held concurrently by one plugin (64 MiB native / 8 MiB wasm32).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PLUGIN_SURFACE_BYTES: usize = 64 << 20;
@@ -135,6 +138,8 @@ pub struct Images {
     decoding_count: usize,
     /// Drained once by `poll()` when `update_rgba` upgrades or resizes a surface.
     surface_notify: SurfaceNotify,
+    /// Shared lock-free flag set by `NativeSurfaceEndpoint` workers when a surface's dimensions change.
+    native_size_dirty: Arc<AtomicBool>,
     /// Pending off-thread encoded-frame decodes targeting existing surfaces (`Images.UpdateEncodedAsync`).
     pending_surface_decodes: Vec<PendingSurfaceDecode>,
 }
@@ -303,11 +308,17 @@ impl Images {
         let mut count = 0usize;
         let mut bytes = 0usize;
         for (&id, entry) in &self.map {
-            if entry.plugin == plugin && exclude != Some(id)
-                && let Load::Surface { size: [w, h], .. } = &entry.load
-            {
-                count += 1;
-                bytes = bytes.saturating_add(rgba_bytes(*w, *h));
+            if entry.plugin == plugin && exclude != Some(id) {
+                match &entry.load {
+                    Load::Surface { size: [w, h], .. } => {
+                        count += 1;
+                        bytes = bytes.saturating_add(rgba_bytes(*w, *h));
+                    }
+                    Load::Native { .. } => {
+                        count += 1;
+                    }
+                    _ => {}
+                }
             }
         }
         (count, bytes)
@@ -335,6 +346,48 @@ impl Images {
         )
     }
 
+    /// Allocates a cross-process GPU `NativeSurface` (`Images:CreateNativeSurface`) bound to a
+    /// local IPC endpoint, tied to `vm` so hot reloads clean it up automatically.
+    pub fn create_native_surface(
+        &mut self,
+        plugin: &str,
+        vm: Option<u64>,
+        temp_dir: std::path::PathBuf,
+    ) -> Option<opencode_plugin_spec::NativeSurfaceInfo> {
+        let StoreState::Started { waker, .. } = &self.state else { return None };
+        let (mut total_surfaces, mut native_surfaces) = (0usize, 0usize);
+        for entry in self.map.values() {
+            if entry.plugin == plugin {
+                match entry.load {
+                    Load::Surface { .. } => total_surfaces += 1,
+                    Load::Native { .. } => {
+                        total_surfaces += 1;
+                        native_surfaces += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if total_surfaces >= MAX_PLUGIN_SURFACES || native_surfaces >= MAX_PLUGIN_NATIVE_SURFACES {
+            return None;
+        }
+        let (endpoint, address, token) =
+            native_surface::spawn_endpoint(temp_dir, Arc::clone(&self.native_size_dirty), waker.clone())?;
+        let handle_gen = bump_surface_gen(&mut self.next_surface_gen);
+        let id = self.insert(
+            plugin,
+            vm,
+            Load::Native { endpoint, handle_gen, reported_size: 0 },
+            ByteEncoding::RawOrSurface,
+            None,
+        );
+        Some(opencode_plugin_spec::NativeSurfaceInfo {
+            id: opencode_plugin_spec::ImageId(id),
+            endpoint: address,
+            token,
+        })
+    }
+
     /// Updates an existing RGBA image or surface in place (`Images:UpdateRgba`) without allocating
     /// a new ID or copying the frame buffer a second time. Frames up to `4096` px per side stream
     /// through Rune's `Pixels::set` path (straight-alpha sRGB RGBA8, reusing the backing buffer in
@@ -357,7 +410,11 @@ impl Images {
         if bytes.len() != needed {
             return false;
         }
-        let Some(entry) = self.entry_for(plugin, id).filter(|e| e.source_key.is_none() && expected_rev.is_none_or(|r| e.revision == r)) else {
+        let Some(entry) = self.entry_for(plugin, id).filter(|e| {
+            e.source_key.is_none()
+                && !matches!(e.load, Load::Native { .. })
+                && expected_rev.is_none_or(|r| e.revision == r)
+        }) else {
             return false;
         };
         let is_surface = matches!(entry.load, Load::Surface { .. });
@@ -578,6 +635,7 @@ impl Images {
             || self.surface_notify == SurfaceNotify::Changed
             || !self.pending_surface_decodes.is_empty()
             || self.fetched_pending.load(Ordering::Acquire)
+            || self.native_size_dirty.load(Ordering::Acquire)
     }
 
     /// Steps every image whose bytes landed or whose decode settled; true when what a render
@@ -591,7 +649,13 @@ impl Images {
     pub fn poll_checking_only(&mut self, plugin: &str) -> (bool, bool) {
         let has_fetched = self.fetched_pending.load(Ordering::Acquire);
         let surface_changed = std::mem::take(&mut self.surface_notify) == SurfaceNotify::Changed;
-        if !has_fetched && !surface_changed && self.decoding_count == 0 && self.pending_surface_decodes.is_empty() {
+        let native_dirty = self.native_size_dirty.swap(false, Ordering::AcqRel);
+        if !has_fetched
+            && !surface_changed
+            && !native_dirty
+            && self.decoding_count == 0
+            && self.pending_surface_decodes.is_empty()
+        {
             return (false, false);
         }
         let fetched = if has_fetched {
@@ -624,6 +688,18 @@ impl Images {
                 apply(self, id, LoadEvent::Decoded);
             }
         }
+        if native_dirty {
+            for entry in self.map.values_mut() {
+                if let Load::Native { endpoint, reported_size, .. } = &mut entry.load {
+                    let cur = endpoint.size_packed();
+                    if *reported_size != cur {
+                        *reported_size = cur;
+                        changed = true;
+                        only_plugin &= !plugin.is_empty() && entry.plugin == plugin;
+                    }
+                }
+            }
+        }
         self.drain_pending_surface_decodes(plugin, &mut changed, &mut only_plugin);
         (changed, changed && only_plugin)
     }
@@ -652,10 +728,12 @@ impl Images {
     }
 
     fn remove_entry(&mut self, id: u32) {
-        if let Some(removed) = self.map.remove(&id)
-            && matches!(removed.load, Load::Decoding { .. })
-        {
-            self.decoding_count = self.decoding_count.saturating_sub(1);
+        if let Some(removed) = self.map.remove(&id) {
+            match &removed.load {
+                Load::Decoding { .. } => self.decoding_count = self.decoding_count.saturating_sub(1),
+                Load::Native { endpoint, .. } => endpoint.close(),
+                _ => {}
+            }
         }
     }
 
@@ -663,8 +741,12 @@ impl Images {
         let decoding = &mut self.decoding_count;
         self.map.retain(|_, e| {
             let kept = keep(e);
-            if !kept && matches!(e.load, Load::Decoding { .. }) {
-                *decoding = decoding.saturating_sub(1);
+            if !kept {
+                match &e.load {
+                    Load::Decoding { .. } => *decoding = decoding.saturating_sub(1),
+                    Load::Native { endpoint, .. } => endpoint.close(),
+                    _ => {}
+                }
             }
             kept
         });

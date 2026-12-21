@@ -263,7 +263,7 @@ Set `alwaysInTitlebar: true` on `TitlebarItemSpec` to keep a titlebar button in 
 | Confined data files | `App.ReadDataFileAsync`, `ReadDataBytesAsync`, `WriteDataFileAsync`, `ListDataDirAsync`, and `DeleteDataFileAsync` stay inside `PluginDataDir` (or `TempDir` with `{ temp: true }`) with no extra capability, serialized under a shared 64 MiB quota. |
 | Remote workspace reads | On remote servers and `wasm32`, `Workspace` reads fall back to `/api/fs/*`, reporting `0` for `size` and `modified`. |
 | Binary processes and audio | `Process` supports `{ encoding: "bytes" }`, `WriteBytes`, `OutputBytes`, and `stdoutBytes`/`stderrBytes`. `Audio.SetVolume` clamps gain to `0..1` on the plugin's active clip. |
-| Surfaces, clipboard, windows | `Images.UpdateEncodedAsync` decodes PNG/JPEG/WebP off the UI thread; `Images.UpdateRgbaRect` patches a rect and resubmits the full frame (returns `false` when readback is unavailable). `System.ClipboardTextAsync` needs `clipboard-read`. `Windows.Displays` and `ParentBounds` return geometry. `Server.OnEvent(type, { allServers: true })` includes `event.server`. |
+| Surfaces, clipboard, windows | `Images.UpdateEncodedAsync` decodes PNG/JPEG/WebP off the UI thread; `Images.UpdateRgbaRect` patches a rect and resubmits the full frame (returns `false` when readback is unavailable); `Images.CreateNativeSurface` (1.23, desktop, `process`) allocates a zero-copy cross-process GPU surface (`dmabuf` on Linux; `null` elsewhere) bound to an authenticated local IPC endpoint. `System.ClipboardTextAsync` needs `clipboard-read`. `Windows.Displays` and `ParentBounds` return geometry. `Server.OnEvent(type, { allServers: true })` includes `event.server`. |
 | Theme, route, ownership | `Theme.Scheme`/`SetScheme`, `App.Route`/`RouteChanged`, and `Sessions.SetOwner` (`hideFromList` and `badge` are rendered; `icon` is stored for later; entries reap on stop or reload). |
 | Composer, editors, mentions | `Composer.IsEmpty`, `Directory`, `Agent`, `SetAgent`, `Selection`, `SetSelection`, `RevealCaret`, and `Submitted`. `Editor.SelectionUtf16`/`SetSelectionUtf16` pair with the UTF-8 methods. `ctx.AddMentionProvider` is synchronous (32-item aggregate cap, 500 ms inter-callback budget, 500 ms context-keyed TTL cache). |
 
@@ -290,7 +290,24 @@ ui.canvas({
 ### Widgets and interaction upgrades
 
 - **7 new nodes:** `ui.progressBar` (determinate or 30 fps `indeterminate` sweep), `ui.tabs` (`pill` or `underline`, optional icon/badge/disabled), `ui.collapsible`, `ui.slider` (with optional `showValue`; `onChange` delivers `{ numberValue, committed }`), `ui.table` (controlled: caller-owned sorting, capped at 64 columns / 2,000 rows, optional opaque `stickyHeader`, `onSort`, `onRowPress`), `ui.tree` (depth 32 / 2,000 visible nodes, `onSelect`, `onToggle`), and `ui.chart` (`line`, single-series `bar` plotting `series[0]`, or `sparkline`; `onHover` fires for `line` and `bar` only).
-- **Upgrades:** `ui.segmented` adds `showLabels` (with optional item `icon`); `ui.badge` supports `variant`, `icon`, `mono`, `standard`, and `highContrast`; `ui.icon` adds `spin` and `essential` (30 fps rotation respecting reduced motion); `ui.surface` adds `captureKeys` (forwarding all keys except OS quit `Cmd/Ctrl+Q` and `Alt+F4`); `ui.frame` adds `stickyTop` (with opaque `bg-base` fallback) and native `onFileDrop`; `ui.field` adds `onPaste` (`{ hasImage, text? }`); `Popover.Open` accepts `{ x, y, offset }` without `anchorKey`.
+- **Upgrades:** `ui.segmented` adds `showLabels` (with optional item `icon`); `ui.badge` supports `variant`, `icon`, `mono`, `standard`, and `highContrast`; `ui.icon` adds `spin` and `essential` (30 fps rotation respecting reduced motion); `ui.surface` adds `captureKeys` (forwarding all keys except OS quit `Cmd/Ctrl+Q` and `Alt+F4`) and `unscaled` (1.23, one texel per device pixel anchored top-left); `ui.frame` adds `stickyTop` (with opaque `bg-base` fallback) and native `onFileDrop`; `ui.field` adds `onPaste` (`{ hasImage, text? }`); `Popover.Open` accepts `{ x, y, offset }` without `anchorKey`.
+
+### Cross-process GPU surfaces (`Images.CreateNativeSurface`, 1.23)
+
+Desktop plugins with `capabilities = ["process"]` can call `Images.CreateNativeSurface()` to show frames from a child process in `ui.surface({ image: ns.id, unscaled: true })` without copying pixels through JS. Linux only (`dmabuf`); returns `null` on other platforms and `wasm32`.
+
+```js
+const ns = Images.CreateNativeSurface();
+if (ns) {
+  // Pass ns.endpoint and ns.token to the child process.
+  // Render: ui.surface({ image: ns.id, unscaled: true, onPointerDown: ... })
+  // Release on dispose: Images.Release(ns.id);
+}
+```
+
+- **Handshake.** The host binds a `0600` `AF_UNIX` socket in a `0700` directory, accepts same-UID peers only (`SO_PEERCRED`), and serves one producer at a time. Each side sends one JSON object per line. The host opens with `{"type":"hello","version":1,"auth":true,"transports":[...],"render_node":...,"formats":[[fourcc,modifier],...]}`. When the host GPU imports DMA-BUFs, `transports` is `["dmabuf"]`, `render_node` names the GPU to render on, and `formats` lists the `(fourcc, modifier)` pairs it accepts; otherwise `transports` is `[]` and the plugin can fall back to `Images.UpdateRgba`. The producer must answer `{"type":"auth","token":"<ns.token>"}` within 2 seconds and gets `{"type":"auth","ok":true}`, then `{"type":"layout","w":...,"h":...,"phys_w":...,"phys_h":...,"scale":...}` once the element is laid out and whenever its physical size or scale changes. Render at `phys_w` x `phys_h`.
+- **`dmabuf`.** Register each buffer once with `{"type":"dmabuf_add","pool":...,"slot":...,"w":...,"h":...,"fourcc":...,"offsets":[...],"strides":[...],"modifiers":[...]}` (one array entry per plane, `fourcc` defaulting to `ABGR8888`), sent in a single `sendmsg` carrying one fd per plane as `SCM_RIGHTS`. The host answers `{"type":"pool_ok","pool":...,"slot":...}`. A pool holds up to 8 slots, and adding to a new `pool` id drops the previous pool. Show a slot with `{"type":"dmabuf_present","pool":...,"slot":...,"seq":...}`, with optional `"flip_y":true` and optional `"acquire_fence":true` (paired with one `sync_file` fd). The host sends `{"type":"release","pool":...,"slot":...,"seq":...}` when it no longer uses that frame. Rune keeps a direct-sampled buffer until a newer frame replaces it, so double- or triple-buffer instead of waiting for frame `N`'s release before presenting frame `N+1`.
+- **Other messages.** `{"type":"clear"}` empties the surface. Failures come back as `{"type":"error","message":...}` with `seq`, `pool` and `slot` when known. Keep reading the socket, because the host drops outbound messages if the buffer fills.
 
 ## 11. Custom WGSL shaders and `ColorMatrix` filters
 

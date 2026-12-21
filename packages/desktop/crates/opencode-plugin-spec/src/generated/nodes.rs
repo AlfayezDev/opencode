@@ -777,6 +777,7 @@ pub static UI_SURFACE_PROPS: PropsSpec = PropsSpec::new("UiSurfaceProps", Some(&
     PropSpec::new("image", PropType::Handle("ImageId"), false),
     PropSpec::new("src", PropType::String, false),
     PropSpec::new("fit", PropType::Enum("ImageFit"), false),
+    PropSpec::new("unscaled", PropType::Bool, false),
     PropSpec::new("radius", PropType::Number, false),
     PropSpec::new("placeholder", PropType::Color, false),
     PropSpec::new("focusable", PropType::Bool, false),

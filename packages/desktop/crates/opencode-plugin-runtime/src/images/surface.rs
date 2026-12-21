@@ -98,7 +98,7 @@ impl Images {
         }
         let valid_target = self
             .entry_for(plugin, id)
-            .is_some_and(|e| e.source_key.is_none());
+            .is_some_and(|e| e.source_key.is_none() && !matches!(e.load, Load::Native { .. }));
         let Some(cache) = valid_target.then(|| self.cache().cloned()).flatten() else {
             done.complete(Data::Bool(false));
             return;

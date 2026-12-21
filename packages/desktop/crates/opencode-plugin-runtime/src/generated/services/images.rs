@@ -37,6 +37,7 @@ pub const KEY_CREATE_SURFACE: Key = Key::new("CreateSurface");
 pub const KEY_UPDATE_RGBA: Key = Key::new("UpdateRgba");
 pub const KEY_UPDATE_RGBA_RECT: Key = Key::new("UpdateRgbaRect");
 pub const KEY_UPDATE_ENCODED_ASYNC: Key = Key::new("UpdateEncodedAsync");
+pub const KEY_CREATE_NATIVE_SURFACE: Key = Key::new("CreateNativeSurface");
 pub const KEY_RELEASE: Key = Key::new("Release");
 
 /// Typed host implementation trait for `Images`.
@@ -66,6 +67,8 @@ pub trait Service: 'static {
     fn update_rgba_rect(&self, ctx: &mut HostCtx<'_>, image: spec::ImageId, x: i64, y: i64, width: i64, height: i64, bytes: Vec<u8>) -> JsResult<bool>;
     /// Decodes encoded PNG/JPEG/WebP/GIF image bytes off the UI thread and uploads the RGBA8 frame into existing surface `image`.
     fn update_encoded_async(&self, ctx: &mut HostCtx<'_>, image: spec::ImageId, bytes: Vec<u8>, done: TypedCompleter<bool>) -> JsResult<()>;
+    /// Allocates a cross-process GPU surface bound to a local authenticated IPC endpoint (Linux DMA-BUF; returns `null` on unsupported platforms). Pass `id` to `ui.surface({ image: id, unscaled: true })` and free it with `Images.Release(id)`.
+    fn create_native_surface(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::NativeSurfaceInfo>>>;
     /// Frees an image once nothing draws it.
     fn release(&self, ctx: &mut HostCtx<'_>, image: spec::ImageId) -> JsResult<()>;
 }
@@ -142,6 +145,10 @@ pub fn register<S: Service>(ctx: &mut HostCtx<'_>, obj: Val, half: spec::Half, s
         let p1 = arg_bytes(ctx, args, 1)?;
         svc_10.update_encoded_async(ctx, p0, p1, TypedCompleter::new(done))
     })?;
+    let svc_11 = Rc::clone(&svc);
+    method(ctx, obj, KEY_CREATE_NATIVE_SURFACE.as_str(), move |ctx, _args| {
+        Ok(svc_11.create_native_surface(ctx)?.into_val(ctx))
+    });
     method(ctx, obj, KEY_RELEASE.as_str(), move |ctx, args| {
         let p0 = spec::ImageId(arg_u64(args, 0)? as u32);
         Ok(svc.release(ctx, p0)?.encode_val(ctx))
