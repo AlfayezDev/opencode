@@ -732,6 +732,8 @@ const layer = Layer.effect(
               text,
               description: AutomationEvent.description(record.name, trigger, event?.event.data),
               delivery: "steer",
+              // An ACP agent leaves other synthetic input until its next prompt.
+              result: true,
               metadata: {
                 source: "automation",
                 automation: {

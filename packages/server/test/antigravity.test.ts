@@ -1627,6 +1627,36 @@ test(
             )
             expect(detached.findLast((item) => item.startsWith("Background work you started"))).toContain("detached-ok")
 
+            // An automation's prompt starts its own turn as a new request, in an existing session and in a new child.
+            const automate = (name: string, to: object) =>
+              call<{ id: string }>("/api/experimental/automation", {
+                name,
+                sessionID: work.id,
+                trigger: { type: "every", every: "1 hour" },
+                action: { type: "prompt", prompt: `${name}-prompt`, to },
+              }).pipe(Effect.flatMap((item) => call(`/api/experimental/automation/${item.id}/run`, {})))
+            yield* workWait()
+            yield* automate("automated-session", { session: work.id })
+            yield* workWait()
+            const automated = (yield* transcript(workNative.sessionId)).at(-1)
+            expect(automated).toContain("automated-session-prompt")
+            expect(automated).not.toContain("Background work you started")
+            expect(automated).not.toContain("not a user request")
+            expect(reply((yield* workMessages()).findLast((item) => item.type === "assistant")!)).toContain(
+              "automated-session-prompt",
+            )
+            yield* automate("automated-child", { subagent: "acp-model" })
+            const automatedChild = (yield* call<{ id: string; title?: string }[]>(
+              `/api/session?parentID=${work.id}`,
+            )).find((item) => item.title === "automated-child")
+            if (!automatedChild) throw new Error("No automated child session")
+            yield* call(`/api/experimental/session/${automatedChild.id}/wait`, {})
+            const automatedReply = (yield* call<SessionMessage.Info[]>(
+              `/api/session/${automatedChild.id}/message?order=asc&limit=200`,
+            )).findLast((item) => item.type === "assistant")
+            if (!automatedReply) throw new Error("No automated child reply")
+            expect(reply(automatedReply)).toContain("automated-child-prompt")
+
             const drainSession = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
             const drainUser = (yield* workMessages()).find((item) => item.type === "user")
             if (!drainUser || drainUser.type !== "user") throw new Error("No user message")

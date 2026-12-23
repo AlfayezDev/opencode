@@ -144,7 +144,8 @@ The plugin skips registration where opencode cannot start local processes
   an ACP model), for a newly promoted user prompt or synthetic
   item with an internal wake flag set at admission: its producer marked it as a result and did not pass `resume: false`.
   These include a background shell's completion, a Code Mode, image or video job's notice, a
-  subagent's report, restart recovery's job notice, and synthetic input posted through the HTTP API.
+  subagent's report, restart recovery's job notice, an automation's prompt, and synthetic input
+  posted through the HTTP API.
   Other synthetic notices and recovery drains that have no newly promoted
   eligible input settle without calling the agent, so a turn that already committed its
   durable assistant marker before dispatch is never re-run automatically. When a server
@@ -157,9 +158,9 @@ The plugin skips registration where opencode cannot start local processes
   restart recovery's notices about them. Their producers mark them with `metadata.source` and the
   `jobID` or `childID` of the work they report on. A batch of those alone opens with a note that
   background work reported back, so the agent continues its task with the results as data; next to
-  other input they arrive as background context. Any other synthetic input, such as a client's answer
-  to a question the agent asked or the output of a shell command the user ran, reaches the agent as
-  the turn's text, the way a native model receives it.
+  other input they arrive as background context. Any other synthetic input, such as an automation's
+  prompt, a client's answer to a question the agent asked or the output of a shell command the user
+  ran, reaches the agent as the turn's text, the way a native model receives it.
 - The same opencode session ID, working directory, and transcript are kept. The reply,
   reasoning, ACP tool calls/results, permission requests, usage, and cancellation are
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.

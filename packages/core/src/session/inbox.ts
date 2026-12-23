@@ -183,7 +183,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
   /**
    * Admits pending work. `wake` rings the doorbell atomically with the admission; a reconciled
    * duplicate never rings again, so replaying an outbox cannot revive a stopped Session. `result`
-   * marks a synthetic background result, the only kind that starts an ACP turn on its own.
+   * marks synthetic input that starts an ACP turn on its own: a background result or an automation's prompt.
    */
   const admit = Effect.fn("SessionInbox.admit")(function* <Type extends Item["type"]>(request: {
     readonly id: SessionMessage.ID
