@@ -1247,7 +1247,7 @@ fn fallback_selects_configured_acp_without_waiting_for_config() {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let home = opencode_util::temp::tempdir().unwrap();
     let deps = Deps {
-        directory: dir.clone().into(),
+        directory: dir.clone(),
         roots: support::roots(support::home_paths(home.path()), "test"),
         route: Route::Home,
         ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx, fail_config: false }))
@@ -1275,7 +1275,7 @@ fn fallback_selects_configured_acp_without_waiting_for_config() {
     .unwrap();
     let recent_roots = support::roots(recent_paths, "test");
     let recent_deps = Deps {
-        directory: dir.clone().into(),
+        directory: dir.clone(),
         roots: recent_roots,
         route: Route::Home,
         ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx: recent_rx, fail_config: false }))
@@ -1290,7 +1290,7 @@ fn fallback_selects_configured_acp_without_waiting_for_config() {
     let _ = fail_tx;
     let fail_home = opencode_util::temp::tempdir().unwrap();
     let fail_deps = Deps {
-        directory: dir.clone().into(),
+        directory: dir.clone(),
         roots: support::roots(support::home_paths(fail_home.path()), "test"),
         events: true,
         route: Route::Home,

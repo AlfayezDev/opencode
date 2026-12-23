@@ -113,7 +113,11 @@ where
     .await?;
     let resume = selected.is_some();
     let session = match selected {
-        Some(session) => session,
+        Some(session) if !input.fork => session,
+        Some(session) => client
+            .session_fork(&SessionForkInput { session_id: session.id, before: None })
+            .await
+            .map_err(TargetError::Mutation)?,
         None => client
             .session_create(&SessionCreateInput {
                 id: input.session.clone().map(Some),
@@ -138,29 +142,18 @@ async fn select_session(
     input: &TargetInput,
 ) -> Result<(Option<SessionInfo>, Option<LocationPublicInfo>), TargetError> {
     if let Some(id) = &input.session {
-        let Some(explicit) = find_session(client, id).await.map_err(TargetError::Request)? else {
-            if input.fork {
-                return Err(TargetError::SessionNotFound);
-            }
-            return Ok((None, None));
-        };
-        return Ok((Some(fork_if(client, explicit, input.fork).await?), None));
+        let explicit = find_session(client, id).await.map_err(TargetError::Request)?;
+        if explicit.is_none() && input.fork {
+            return Err(TargetError::SessionNotFound);
+        }
+        return Ok((explicit, None));
     }
     if !input.continue_latest {
         return Ok((None, None));
     }
     let location = resolve_location(client, input.directory.clone()).await.map_err(TargetError::Request)?;
-    let Some(selected) = latest_session(client, &location).await.map_err(TargetError::Request)? else {
-        return Ok((None, Some(location)));
-    };
-    Ok((Some(fork_if(client, selected, input.fork).await?), None))
-}
-
-async fn fork_if(client: &Client, session: SessionInfo, fork: bool) -> Result<SessionInfo, TargetError> {
-    if !fork {
-        return Ok(session);
-    }
-    client.session_fork(&SessionForkInput { session_id: session.id, before: None }).await.map_err(TargetError::Mutation)
+    let selected = latest_session(client, &location).await.map_err(TargetError::Request)?;
+    Ok((selected, Some(location)))
 }
 
 /// A session, or `None` when the server does not know it (`findSession`).

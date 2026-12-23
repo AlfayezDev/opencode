@@ -1264,6 +1264,8 @@ mod tests {
                 None => names.push(name.trim_matches('"').to_owned()),
             }
         }
+        // `parity/deviations/DLG-external-acp-sessions.md`
+        names.retain(|name| name != "session.external");
         assert_eq!(app_commands(), names);
     }
 
