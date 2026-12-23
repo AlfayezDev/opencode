@@ -861,6 +861,66 @@ describe("Provider and Model", () => {
       expect(yield* models.small(providerID)).toBeUndefined()
     }),
   )
+
+  it.effect(
+    "default model treats ACP models equally across catalog order, recent sessions, and configured defaults",
+    () =>
+      Effect.gen(function* () {
+        const providers = yield* Provider.Service
+        const models = yield* Model.Service
+        const { db } = yield* Database.Service
+        const agy = Provider.ID.antigravity
+        const native = Provider.ID.opencode
+        yield* providers.transform((editor) => {
+          editor.update(agy, (provider) => {
+            provider.package = ""
+          })
+          editor.models.update(agy, Model.ID.make("agy-newest"), (model) => {
+            model.time.released = 300
+          })
+          editor.models.update(agy, Model.ID.make("agy-configured"), (model) => {
+            model.time.released = 50
+          })
+          editor.update(native, (provider) => {
+            provider.package = "@opencode/ai/providers/openai-compatible"
+          })
+          editor.models.update(native, Model.ID.make("big-pickle"), (model) => {
+            model.time.released = 100
+            model.cost = []
+          })
+        })
+
+        // Cold start: ACP model is newer than free OpenCode model and is not demoted or skipped.
+        expect(yield* models.default()).toMatchObject({ providerID: agy, id: "agy-newest" })
+
+        // Recent top-level session using an ACP model becomes the default.
+        const projectID = Project.ID.make("proj_acp_default")
+        yield* db
+          .insert(ProjectTable)
+          .values({ id: projectID, worktree: AbsolutePath.make("/acp-default"), name: "acp-default", sandboxes: [] })
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: Session.ID.make("ses_acp_recent"),
+            project_id: projectID,
+            slug: "ses_acp_recent",
+            directory: "/acp-default",
+            version: "test",
+            model: { providerID: agy, id: Model.ID.make("agy-configured") },
+            time_created: 10,
+            time_updated: 10,
+          })
+          .run()
+          .pipe(Effect.orDie)
+        expect(yield* models.default()).toMatchObject({ providerID: agy, id: "agy-configured" })
+
+        // Configured default ACP model wins.
+        yield* models.transform((editor) => editor.default.set(agy, Model.ID.make("agy-newest")))
+        expect(yield* models.default()).toMatchObject({ providerID: agy, id: "agy-newest" })
+      }),
+  )
 })
 
 // Bus subscribers run on their own fibers, so give them turns until the condition holds.

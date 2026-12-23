@@ -4,6 +4,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { McpInstructions } from "@opencode/core/mcp/instructions"
+import { ToolDefinition } from "@opencode/ai/effect"
 import type { Permission } from "@opencode/core/permission"
 import { PermissionPolicy } from "@opencode/core/permission/policy"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -44,6 +45,37 @@ const load = (permissions: Permission.Ruleset = []) =>
   })
 
 describe("McpInstructions", () => {
+  it.effect("renders only visible server instructions in the matching mode", () =>
+    Effect.gen(function* () {
+      const service = yield* McpInstructions.Service
+      const direct = yield* service.render({
+        definitions: [new ToolDefinition({ name: "fixture_search", description: "", inputSchema: { type: "object" } })],
+      })
+      expect(direct).toContain("Fixture instructions")
+      expect(direct).not.toContain("through `execute`")
+      const code = yield* service.render({
+        definitions: [],
+        codeModeCatalog: {
+          tools: [
+            {
+              type: "namespace",
+              name: "fixture",
+              tools: [{ type: "tool", name: "search", description: "", signature: "" }],
+            },
+          ],
+        },
+      })
+      expect(code).toContain("through `execute`")
+      expect(yield* service.render({ definitions: [] })).toBeUndefined()
+    }).pipe(
+      Effect.provide(
+        layer(
+          () => [instructions("fixture", "Fixture instructions")],
+          () => [tool("fixture")],
+        ),
+      ),
+    ),
+  )
   it.effect("renders instructions for servers with at least one reachable snapshot tool", () =>
     Effect.gen(function* () {
       const registry = yield* Tool.Service

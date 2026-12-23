@@ -3353,6 +3353,63 @@ export interface ExperimentalConfigApi<E = never> {
   readonly update: ExperimentalConfigUpdateOperation<E>
 }
 
+export type ExperimentalAcpBackendsInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+export type ExperimentalAcpBackendsOutput = {
+  readonly location: Location.PublicRef
+  readonly data: ReadonlyArray<{ readonly id: string; readonly name: string; readonly providerID: Provider.ID }>
+}
+export type ExperimentalAcpBackendsOperation<E = never> = (
+  input?: ExperimentalAcpBackendsInput,
+) => Effect.Effect<ExperimentalAcpBackendsOutput, E>
+
+export type ExperimentalAcpSessionsInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly cursor?: string | undefined
+}
+export type ExperimentalAcpSessionsOutput = {
+  readonly location: Location.PublicRef
+  readonly data: {
+    readonly supportsList: boolean
+    readonly sessions: ReadonlyArray<{
+      readonly sessionId: string
+      readonly cwd: string
+      readonly title?: string | undefined
+      readonly updatedAt?: string | undefined
+    }>
+    readonly nextCursor?: string | undefined
+    readonly accountContext?: string | undefined
+  }
+}
+export type ExperimentalAcpSessionsOperation<E = never> = (
+  input: ExperimentalAcpSessionsInput,
+) => Effect.Effect<ExperimentalAcpSessionsOutput, E>
+
+export type ExperimentalAcpOpenInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionId: string
+  readonly title?: string | undefined
+  readonly accountContext?: string | undefined
+}
+export type ExperimentalAcpOpenOutput = {
+  readonly session: Session.Info
+  readonly created: boolean
+  readonly backendID: string
+  readonly externalSessionId: string
+}
+export type ExperimentalAcpOpenOperation<E = never> = (
+  input: ExperimentalAcpOpenInput,
+) => Effect.Effect<ExperimentalAcpOpenOutput, E>
+
+export interface ExperimentalAcpApi<E = never> {
+  readonly backends: ExperimentalAcpBackendsOperation<E>
+  readonly sessions: ExperimentalAcpSessionsOperation<E>
+  readonly open: ExperimentalAcpOpenOperation<E>
+}
+
 /** @deprecated Use `ExperimentalSessionStatsInput`. Removed in the next minor. */
 export type SessionStatsInput = ExperimentalSessionStatsInput
 
@@ -3601,6 +3658,7 @@ export interface AppApi<E = never> {
     readonly usage: ExperimentalUsageApi<E>
     readonly flag: ExperimentalFlagApi<E>
     readonly config: ExperimentalConfigApi<E>
+    readonly acp: ExperimentalAcpApi<E>
   }
   readonly message: MessageApi<E>
   readonly model: ModelApi<E>

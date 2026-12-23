@@ -645,7 +645,12 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
           yield* (input.archived ? sessions.archive : sessions.unarchive)(input.sessionID)
       }),
       move: sessions.move,
-      synthetic: sessions.synthetic,
+      synthetic: (input) => {
+        // Only OpenCode's own background-result producers may set result.
+        const { result, ...rest } = input as typeof input & { result?: boolean }
+        void result
+        return sessions.synthetic(rest)
+      },
       interrupt: (input) =>
         sessions
           .interrupt(input.sessionID, { resume: input.resume })

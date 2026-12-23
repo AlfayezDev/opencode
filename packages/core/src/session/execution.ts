@@ -54,6 +54,8 @@ export interface Interface {
       readonly resume?: boolean
     },
   ) => Effect.Effect<boolean>
+  /** Marks process teardown in progress before child resources close so in-flight turns settle as shutdown interruptions. */
+  readonly beginShutdown?: Effect.Effect<void>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   /** Rechecks a held subagent report after blocking work settles or is cancelled. */
@@ -195,6 +197,12 @@ export const layer = Layer.effect(
     )
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
+    let shuttingDown = false
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        shuttingDown = true
+      }),
+    )
     // Stops a running execution as a user's stop, silencing its doorbell without resuming control work.
     const stop = (sessionID: SessionSchema.ID, reason: InterruptReason) =>
       db
@@ -202,6 +210,17 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             yield* SessionDoorbell.silence(db, sessionID)
             return yield* coordinator.interrupt(sessionID, reason)
+          }),
+        )
+        .pipe(Effect.orDie)
+    // Rings for work a failing drain leaves behind. Settlement is still ahead and hears it. Serialized
+    // with stop in one transaction so a user interrupt that raced the failure cannot be re-rung.
+    const ringUnlessStopped = (sessionID: SessionSchema.ID, owed: Effect.Effect<boolean> = Effect.succeed(true)) =>
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            if (interruption(sessionID) !== undefined) return
+            if (yield* owed) yield* SessionDoorbell.ring(db, sessionID)
           }),
         )
         .pipe(Effect.orDie)
@@ -222,8 +241,10 @@ export const layer = Layer.effect(
             sessionID,
             at,
             promotable: "input",
-            interruption: () => interruption(sessionID),
+            interruption: () => interruption(sessionID) ?? (shuttingDown ? "shutdown" : undefined),
             stopReason: (reason) => stop(sessionID, reason),
+            active: coordinator.active,
+            wakeControl: ringUnlessStopped(sessionID),
           }),
         )
       }).pipe(
@@ -281,18 +302,16 @@ export const layer = Layer.effect(
           if (Exit.isFailure(exit) && !Cause.hasInterrupts(exit.cause)) {
             // A failed drain that consumed work can leave a control item or a queued prompt behind
             // with no ring of its own, so settlement would end the busy period and strand it. Ring
-            // for it; an untouched head would only repeat what just failed. Serialized with stop
-            // in one transaction so a user interrupt that raced the failure cannot be re-rung.
-            yield* db
-              .transaction(() =>
-                Effect.gen(function* () {
-                  if (interruption(sessionID) !== undefined) return
-                  const after = yield* SessionInbox.boundary(db, sessionID, reach)
-                  if (SessionInbox.head(before)?.id !== SessionInbox.head(after)?.id && SessionInbox.drainable(after))
-                    yield* SessionDoorbell.ring(db, sessionID)
-                }),
-              )
-              .pipe(Effect.orDie)
+            // for it; an untouched head would only repeat what just failed.
+            yield* ringUnlessStopped(
+              sessionID,
+              SessionInbox.boundary(db, sessionID, reach).pipe(
+                Effect.map(
+                  (after) =>
+                    SessionInbox.head(before)?.id !== SessionInbox.head(after)?.id && SessionInbox.drainable(after),
+                ),
+              ),
+            )
           }
           return yield* exit
         }),
@@ -341,6 +360,8 @@ export const layer = Layer.effect(
             )
           }),
         ),
+      idle: (sessionID) =>
+        bus.publish(SessionRunner.ExecutionIdle, { sessionID }, { global: true }).pipe(Effect.asVoid),
     })
     holder.coordinator = coordinator
 
@@ -371,6 +392,9 @@ export const layer = Layer.effect(
       resume: coordinator.run,
       wake: coordinator.wake,
       poke: coordinator.poke,
+      beginShutdown: Effect.sync(() => {
+        shuttingDown = true
+      }),
       awaitIdle: coordinator.awaitIdle,
       silenceIdle,
       recheckSubagent: (sessionID, options) =>
@@ -429,6 +453,7 @@ export const noopLayer = Layer.succeed(
     wake: () => Effect.void,
     poke: () => Effect.void,
     interrupt: () => Effect.succeed(false),
+    beginShutdown: Effect.void,
     awaitIdle: () => Effect.void,
     silenceIdle: () => Effect.succeed(false),
   }),

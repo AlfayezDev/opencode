@@ -46,10 +46,8 @@ export const outstanding = Effect.fnUntraced(function* (
   active?: ReadonlySet<SessionSchema.ID>,
 ) {
   const parents = new Map<SessionSchema.ID, SessionSchema.ID | null>()
-  const owned = yield* Effect.filter(
-    yield* jobs.runningBackground,
-    (recovery) =>
-      descends(store, parents, recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID, sessionID),
+  const owned = yield* Effect.filter(yield* jobs.runningBackground, (recovery) =>
+    descends(store, parents, recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID, sessionID),
   )
   const items: OutstandingItem[] = owned.map((recovery) => {
     if (recovery.kind === "codemode") return recovery
@@ -90,6 +88,22 @@ export const outstanding = Effect.fnUntraced(function* (
     })
   }
   return items
+})
+
+/** Whether any unacknowledged background job row belongs to a Session or one of its descendants. */
+export const hasPending = Effect.fnUntraced(function* (
+  jobs: Pick<Job.Interface, "pendingBackground">,
+  store: Lookup,
+  sessionID: SessionSchema.ID,
+) {
+  const pending = yield* jobs.pendingBackground
+  if (pending.length === 0) return false
+  const parents = new Map<SessionSchema.ID, SessionSchema.ID | null>()
+  for (const item of pending) {
+    const owner = item.recovery.kind === "subagent" ? item.recovery.parentSessionID : item.recovery.sessionID
+    if (yield* descends(store, parents, owner, sessionID)) return true
+  }
+  return false
 })
 
 export type PendingInbox = {
@@ -148,18 +162,16 @@ const pendingInTree = Effect.fnUntraced(function* (
     const children = yield* source.children(current)
     for (const child of children) if (!seen.has(child)) queue.push(child)
   }
-  return rows
-    .toSorted((a, b) => a.order - b.order || a.index - b.index)
-    .map((entry) => entry.item)
+  return rows.toSorted((a, b) => a.order - b.order || a.index - b.index).map((entry) => entry.item)
 })
 
 /** Pending promotable inbox prompts in a Session's subtree, oldest first. */
 export const pendingInbox = Effect.fn("SessionBackground.pendingInbox")(function* (
   db: Database.Interface["db"],
   store: Lookup & {
-    readonly list: (input: { readonly parentID: SessionSchema.ID }) => Effect.Effect<
-      ReadonlyArray<{ readonly id: SessionSchema.ID }>
-    >
+    readonly list: (input: {
+      readonly parentID: SessionSchema.ID
+    }) => Effect.Effect<ReadonlyArray<{ readonly id: SessionSchema.ID }>>
   },
   sessionID: SessionSchema.ID,
 ) {
@@ -217,17 +229,15 @@ type BlockingDeps = {
  */
 export const blocking = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, deps: BlockingDeps) {
   const parents = new Map<SessionSchema.ID, SessionSchema.ID | null>()
-  const owned = yield* Effect.filter(
-    yield* deps.jobs.unacknowledgedBackground,
-    ({ recovery }) =>
-      recovery.kind === "shell" && ShellPersistent.isMarked(recovery)
-        ? Effect.succeed(false)
-        : descends(
-            deps.store,
-            parents,
-            recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID,
-            sessionID,
-          ),
+  const owned = yield* Effect.filter(yield* deps.jobs.unacknowledgedBackground, ({ recovery }) =>
+    recovery.kind === "shell" && ShellPersistent.isMarked(recovery)
+      ? Effect.succeed(false)
+      : descends(
+          deps.store,
+          parents,
+          recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID,
+          sessionID,
+        ),
   )
   const items: BlockingItem[] = owned.map(({ id, recovery }) => ({ kind: "job" as const, id, recovery }))
   if (deps.pending) {
@@ -241,8 +251,7 @@ export const blocking = Effect.fnUntraced(function* (sessionID: SessionSchema.ID
       })
     }
   }
-  const active =
-    deps.active === undefined ? undefined : Effect.isEffect(deps.active) ? yield* deps.active : deps.active
+  const active = deps.active === undefined ? undefined : Effect.isEffect(deps.active) ? yield* deps.active : deps.active
   if (active && active.size > 0) {
     for (const activeID of active) {
       if (activeID === sessionID || CodeModeAgents.isStopping(activeID)) continue

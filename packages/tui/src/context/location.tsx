@@ -9,6 +9,7 @@ export const LocationContext = createContext<{
   // The target location as set, available before the server-synced info in `current` arrives.
   readonly ref: LocationRef | undefined
   readonly error: { readonly location: LocationRef; readonly cause: unknown } | undefined
+  readonly configError: unknown | undefined
   set: (location?: LocationRef) => void
 }>()
 
@@ -17,6 +18,7 @@ export function LocationProvider(props: ParentProps) {
   const data = useData()
   const [ref, setRef] = createSignal<LocationRef>()
   const [error, setError] = createSignal<{ readonly location: LocationRef; readonly cause: unknown }>()
+  const [configError, setConfigError] = createSignal<unknown>()
   let generation = 0
   const current = createMemo(() => data.location.info(ref()))
 
@@ -29,6 +31,7 @@ export function LocationProvider(props: ParentProps) {
         ? undefined
         : location
     setError(undefined)
+    setConfigError(undefined)
     // Only the server's typed LocationNotFoundError proves the folder is gone. Other failures, such as
     // plugins still activating after a restart, are retried and never block the composer.
     void retry(() => (generation === attempt ? data.location.sync(target) : Promise.resolve()), {
@@ -43,6 +46,20 @@ export function LocationProvider(props: ParentProps) {
       )
         return
       setError({ location, cause })
+    })
+    // Track /api/config independently so failures in sibling catalog endpoints (/api/skill, etc.)
+    // never misreport a config failure or block cold-start model fallback.
+    void retry(() => (generation === attempt ? data.location.config.sync(target) : Promise.resolve()), {
+      retryIf: (cause) => generation === attempt && !isLocationNotFoundError(cause),
+    }).catch((cause) => {
+      const current = ref()
+      if (
+        generation !== attempt ||
+        current?.directory !== location.directory ||
+        current.workspaceID !== location.workspaceID
+      )
+        return
+      if (data.location.config.list(target) === undefined) setConfigError(cause)
     })
   }
 
@@ -64,6 +81,9 @@ export function LocationProvider(props: ParentProps) {
         },
         get error() {
           return error()
+        },
+        get configError() {
+          return data.location.config.list(ref()) === undefined ? configError() : undefined
         },
         set,
       }}

@@ -6,7 +6,7 @@ import type { Model } from "@opencode/schema/model"
 import type { RelativePath } from "@opencode/schema/schema"
 import type { Snapshot } from "@opencode/schema/snapshot"
 import type { TokenUsage } from "@opencode/schema/token-usage"
-import { Effect, Fiber, Iterable } from "effect"
+import { Effect, Fiber, Iterable, type Scope } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../event.js"
@@ -27,8 +27,11 @@ type Input = {
   readonly model: Model.Ref
   readonly credentialID?: Credential.ID
   readonly metadataKey: string
+  readonly assistantMetadata?: SessionMessage.Assistant["metadata"]
   /** The start snapshot, awaited before `Step.Started` so its capture can overlap the provider request. */
   readonly pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>
+  /** Stream lifetime when events arrive through separate callback fibers. */
+  readonly fragmentScope?: Scope.Scope
   readonly started: number
   readonly assistantMessageID: SessionMessage.ID
 }
@@ -137,21 +140,33 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
   let stepFailure: SessionError.Error | undefined
   let stepSettlement: StepRecord["finish"]
 
-  const startAssistant = Effect.fnUntraced(function* () {
+  const startAssistant = Effect.fnUntraced(function* (commit?: () => Effect.Effect<void>) {
     if (stepStarted) return assistantMessageID
     const snapshot = input.pendingSnapshot ? yield* input.pendingSnapshot : undefined
     // Check again after the await, so the check and the mark below never straddle a yield.
     if (stepStarted) return assistantMessageID
     stepStarted = true
-    yield* bus.publish(SessionEvent.Step.Started, {
-      sessionID: input.sessionID,
-      agent: input.agent,
-      model: input.model,
-      credentialID: input.credentialID,
-      assistantMessageID,
-      snapshot,
-      started: input.started,
-    })
+    const options =
+      input.assistantMetadata === undefined && commit === undefined
+        ? undefined
+        : {
+            ...(input.assistantMetadata === undefined ? {} : { metadata: input.assistantMetadata }),
+            ...(commit === undefined ? {} : { commit }),
+          }
+    yield* bus.publish(
+      SessionEvent.Step.Started,
+      {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        model: input.model,
+        credentialID: input.credentialID,
+        assistantMessageID,
+        snapshot,
+        started: input.started,
+      },
+      options,
+    )
+
     return assistantMessageID
   })
   const currentAssistantMessageID = () =>
@@ -228,7 +243,9 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
               current.timer = undefined
             }),
           ),
-          Effect.forkChild({ startImmediately: true }),
+          input.fragmentScope
+            ? Effect.forkIn(input.fragmentScope, { startImmediately: true })
+            : Effect.forkChild({ startImmediately: true }),
         )
       }
       return current.ordinal
@@ -437,22 +454,29 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
   })
 
   const publishStepFailure = Effect.fnUntraced(function* (details?: {
+    readonly native?: SessionMessage.Native
     readonly cost?: Money.USD
     readonly tokens?: TokenUsage.Info
     readonly snapshot?: Snapshot.ID
     readonly files?: readonly RelativePath[]
+    readonly commit?: () => Effect.Effect<void>
   }) {
     if (stepFailure === undefined) return
     const assistantMessageID = yield* startAssistant()
-    yield* bus.publish(SessionEvent.Step.Failed, {
-      sessionID: input.sessionID,
-      assistantMessageID,
-      error: stepFailure,
-      finish: stepSettlement?.finish === "content-filter" ? stepSettlement.finish : undefined,
-      rawFinish: stepSettlement?.rawFinish,
-      native: stepSettlement?.native,
-      ...details,
-    })
+    const { commit, ...rest } = details ?? {}
+    yield* bus.publish(
+      SessionEvent.Step.Failed,
+      {
+        sessionID: input.sessionID,
+        assistantMessageID,
+        error: stepFailure,
+        finish: stepSettlement?.finish === "content-filter" ? stepSettlement.finish : undefined,
+        rawFinish: stepSettlement?.rawFinish,
+        native: stepSettlement?.native,
+        ...rest,
+      },
+      commit === undefined ? undefined : { commit },
+    )
   })
 
   const failUnsettledTools = Effect.fn("SessionRunner.failUnsettledTools")(
@@ -659,6 +683,9 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
       ),
     }),
     startAssistant,
+    markStarted: () => {
+      stepStarted = true
+    },
     streamed,
   }
 }

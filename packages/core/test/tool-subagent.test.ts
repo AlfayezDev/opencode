@@ -25,6 +25,7 @@ import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -55,6 +56,25 @@ const overrideModel = Model.Ref.make({
   variant: Model.VariantID.make("fast"),
 })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+
+test("available subagents exclude primary, hidden and denied agents and sort the rest", () => {
+  const agent = (id: string) => Agent.Info.default(Agent.ID.make(id))
+  const selected = {
+    ...agent("build"),
+    permissions: [{ action: "subagent", resource: "denied", effect: "deny" as const }],
+  }
+  const entries = [
+    { ...agent("zeta"), mode: "subagent" as const },
+    { ...agent("denied"), mode: "subagent" as const },
+    { ...agent("hidden"), mode: "subagent" as const, hidden: true },
+    agent("primary"),
+    { ...agent("alpha"), mode: "all" as const, description: "Alpha." },
+  ]
+  expect(SubagentTool.availableSubagents(entries, selected)).toBe(
+    "Available subagents:\n- alpha: Alpha.\n- zeta: This subagent should only be called when explicitly requested.",
+  )
+  expect(SubagentTool.availableSubagents(entries.slice(1, 4), selected)).toBeUndefined()
+})
 
 const outputSessionID = (value: unknown) =>
   Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID
@@ -128,6 +148,7 @@ const subagentPluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    AcpBackend.node,
     Agent.node,
     Config.node,
     Flag.node,
@@ -979,6 +1000,139 @@ describe("SubagentTool", () => {
       ),
     ),
   )
+
+  it.effect("allows ACP models across create, override, inheritance (including variant), and continuation", () =>
+    Effect.scoped(
+      tmpdirScoped().pipe(
+        Effect.flatMap((dir) =>
+          Effect.gen(function* () {
+            const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+            const sessions = yield* Session.Service
+            const locations = yield* LocationServiceMap.Service
+            const acpModel = Model.Ref.make({
+              providerID: Provider.ID.antigravity,
+              id: Model.ID.make("gemini-acp"),
+              variant: Model.VariantID.make("medium"),
+            })
+            const nativeOverride = Model.Ref.make({
+              providerID: Provider.ID.antigravity,
+              id: Model.ID.make("native-override"),
+            })
+
+            const parent = yield* sessions.create({ location, model: parentModel })
+            yield* withSubagent(parent.location)
+            yield* Provider.Service.use((providers) =>
+              providers.transform((editor) => {
+                editor.update(Provider.ID.antigravity, (provider) => {
+                  provider.package = ""
+                })
+                editor.models.update(acpModel.providerID, acpModel.id, (model) => {
+                  model.package = ""
+                  model.variants = [
+                    { id: Model.VariantID.make("medium"), settings: { acpModelID: "gemini-acp-medium" } },
+                  ]
+                })
+                editor.models.update(nativeOverride.providerID, nativeOverride.id, (model) => {
+                  model.package = "@ai-sdk/openai-compatible"
+                })
+              }),
+            ).pipe(Effect.provide(locations.get(parent.location)))
+            yield* Agent.Service.use((agents) =>
+              agents.transform((editor) => {
+                editor.update(Agent.ID.make("acp-subagent"), (agent) => {
+                  agent.mode = "subagent"
+                  agent.model = acpModel
+                })
+                editor.update(Agent.ID.make("inherit-subagent"), (agent) => {
+                  agent.mode = "subagent"
+                  agent.model = undefined
+                })
+              }),
+            ).pipe(Effect.provide(locations.get(parent.location)))
+
+            const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+            const invoke = (sessionID: Session.ID, id: string, input: Record<string, unknown>) =>
+              executeTool(registry, {
+                sessionID,
+                ...toolIdentity,
+                call: {
+                  type: "tool-call",
+                  id,
+                  name: SubagentTool.name,
+                  input,
+                },
+              })
+
+            // 1. Subagent configured with an ACP model creates a child with that ACP model and variant.
+            const configured = yield* invoke(parent.id, "call-acp-configured", {
+              agent: "acp-subagent",
+              description: "acp configured",
+              prompt: "work",
+            })
+            expect(configured.status).toBe("completed")
+            if (configured.status !== "completed") return
+            expect((yield* sessions.get(outputSessionID(configured.metadata))).model).toMatchObject(acpModel)
+
+            // 2. Explicit ACP model override (with variant) on create succeeds.
+            const overridden = yield* invoke(parent.id, "call-acp-override", {
+              agent: "reviewer",
+              description: "acp override",
+              prompt: "work",
+              model: `${acpModel.providerID}/${acpModel.id}#medium`,
+            })
+            expect(overridden.status).toBe("completed")
+            if (overridden.status !== "completed") return
+            expect((yield* sessions.get(outputSessionID(overridden.metadata))).model).toMatchObject(acpModel)
+
+            // 3. Inherited ACP model from an ACP parent preserves both model and variant when agent.model is unset.
+            const acpParent = yield* sessions.create({ location, model: acpModel })
+            const inherited = yield* invoke(acpParent.id, "call-acp-inherited", {
+              agent: "inherit-subagent",
+              description: "acp inherited",
+              prompt: "work",
+            })
+            expect(inherited.status).toBe("completed")
+            if (inherited.status !== "completed") return
+            expect((yield* sessions.get(outputSessionID(inherited.metadata))).model).toMatchObject(acpModel)
+
+            // 4. Native model override under the same provider ID is also allowed.
+            const allowed = yield* invoke(acpParent.id, "call-native-override", {
+              agent: "inherit-subagent",
+              description: "native override",
+              prompt: "work",
+              model: `${nativeOverride.providerID}/${nativeOverride.id}`,
+            })
+            expect(allowed.status).toBe("completed")
+            if (allowed.status !== "completed") return
+            const childID = outputSessionID(allowed.metadata)
+            expect((yield* sessions.get(childID)).model).toMatchObject(nativeOverride)
+
+            // 5. Continuation switching to an ACP model override or ACP-configured agent updates the child.
+            const followOverride = yield* invoke(acpParent.id, "call-follow-override", {
+              agent: "inherit-subagent",
+              sessionID: childID,
+              description: "follow override",
+              prompt: "more",
+              model: `${acpModel.providerID}/${acpModel.id}#medium`,
+            })
+            expect(followOverride.status).toBe("completed")
+            expect((yield* sessions.get(childID)).model).toMatchObject(acpModel)
+
+            const followSwitch = yield* invoke(acpParent.id, "call-follow-switch", {
+              agent: "acp-subagent",
+              sessionID: childID,
+              description: "follow switch",
+              prompt: "more",
+            })
+            expect(followSwitch.status).toBe("completed")
+            const after = yield* sessions.get(childID)
+            expect(after.agent).toBe(Agent.ID.make("acp-subagent"))
+            expect(after.model).toMatchObject(acpModel)
+          }),
+        ),
+      ),
+    ),
+  )
 })
 
 /** A parent with the subagent tool registered, its child calls, and every synthetic notice it received. */
@@ -1144,76 +1298,78 @@ describe("SubagentJob cancellation", () => {
     }),
   )
 
-  completionIt.live("strips the inherited persistent variant for OpenAI subagents while preserving ordinary variants", () =>
-    tmpdirScoped().pipe(
-      Effect.flatMap((dir) =>
-        Effect.gen(function* () {
-          const sessions = yield* Session.Service
-          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
-          const persistentParent = yield* sessions.create({
-            location,
-            model: Model.Ref.make({
-              providerID: Provider.ID.openai,
-              id: Model.ID.make("gpt-6.3-astra"),
-              variant: Model.VariantID.make("persistent"),
-            }),
-            title: "Persistent parent",
-          })
-          const highParent = yield* sessions.create({
-            location,
-            model: Model.Ref.make({
-              providerID: Provider.ID.openai,
-              id: Model.ID.make("gpt-6.3-astra"),
-              variant: Model.VariantID.make("high"),
-            }),
-            title: "High parent",
-          })
-          yield* withSubagent(location)
-          const locations = yield* LocationServiceMap.Service
-          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(location)))
-          const snapshot = yield* registry.snapshot()
+  completionIt.live(
+    "strips the inherited persistent variant for OpenAI subagents while preserving ordinary variants",
+    () =>
+      tmpdirScoped().pipe(
+        Effect.flatMap((dir) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+            const persistentParent = yield* sessions.create({
+              location,
+              model: Model.Ref.make({
+                providerID: Provider.ID.openai,
+                id: Model.ID.make("gpt-6.3-astra"),
+                variant: Model.VariantID.make("persistent"),
+              }),
+              title: "Persistent parent",
+            })
+            const highParent = yield* sessions.create({
+              location,
+              model: Model.Ref.make({
+                providerID: Provider.ID.openai,
+                id: Model.ID.make("gpt-6.3-astra"),
+                variant: Model.VariantID.make("high"),
+              }),
+              title: "High parent",
+            })
+            yield* withSubagent(location)
+            const locations = yield* LocationServiceMap.Service
+            const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(location)))
+            const snapshot = yield* registry.snapshot()
 
-          const fromPersistent = yield* snapshot.execute({
-            sessionID: persistentParent.id,
-            agent: Agent.defaultID,
-            messageID: SessionMessage.ID.create(),
-            call: {
-              type: "tool-call",
-              id: "call-sub-persistent",
-              name: SubagentTool.name,
-              input: { agent: "fallback", description: "sub from persistent", prompt: "review" },
-            },
-          })
-          const persistentChild = yield* sessions.get(outputSessionID(fromPersistent.metadata))
-          expect(persistentChild.model).toEqual(
-            Model.Ref.make({
-              providerID: Provider.ID.openai,
-              id: Model.ID.make("gpt-6.3-astra"),
-              variant: Model.VariantID.make("default"),
-            }),
-          )
+            const fromPersistent = yield* snapshot.execute({
+              sessionID: persistentParent.id,
+              agent: Agent.defaultID,
+              messageID: SessionMessage.ID.create(),
+              call: {
+                type: "tool-call",
+                id: "call-sub-persistent",
+                name: SubagentTool.name,
+                input: { agent: "fallback", description: "sub from persistent", prompt: "review" },
+              },
+            })
+            const persistentChild = yield* sessions.get(outputSessionID(fromPersistent.metadata))
+            expect(persistentChild.model).toEqual(
+              Model.Ref.make({
+                providerID: Provider.ID.openai,
+                id: Model.ID.make("gpt-6.3-astra"),
+                variant: Model.VariantID.make("default"),
+              }),
+            )
 
-          const fromHigh = yield* snapshot.execute({
-            sessionID: highParent.id,
-            agent: Agent.defaultID,
-            messageID: SessionMessage.ID.create(),
-            call: {
-              type: "tool-call",
-              id: "call-sub-high",
-              name: SubagentTool.name,
-              input: { agent: "fallback", description: "sub from high", prompt: "review" },
-            },
-          })
-          const highChild = yield* sessions.get(outputSessionID(fromHigh.metadata))
-          expect(highChild.model).toEqual(
-            Model.Ref.make({
-              providerID: Provider.ID.openai,
-              id: Model.ID.make("gpt-6.3-astra"),
-              variant: Model.VariantID.make("high"),
-            }),
-          )
-        }),
+            const fromHigh = yield* snapshot.execute({
+              sessionID: highParent.id,
+              agent: Agent.defaultID,
+              messageID: SessionMessage.ID.create(),
+              call: {
+                type: "tool-call",
+                id: "call-sub-high",
+                name: SubagentTool.name,
+                input: { agent: "fallback", description: "sub from high", prompt: "review" },
+              },
+            })
+            const highChild = yield* sessions.get(outputSessionID(fromHigh.metadata))
+            expect(highChild.model).toEqual(
+              Model.Ref.make({
+                providerID: Provider.ID.openai,
+                id: Model.ID.make("gpt-6.3-astra"),
+                variant: Model.VariantID.make("high"),
+              }),
+            )
+          }),
+        ),
       ),
-    ),
   )
 })

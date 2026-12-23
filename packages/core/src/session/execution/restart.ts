@@ -38,7 +38,7 @@ import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionPartTable } from "../sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -274,6 +274,7 @@ export const layer = (options?: Options) =>
       ) {
         const delivered = yield* notices
           .synthetic({
+            result: true,
             id: background.notificationID,
             sessionID: recovery.sessionID,
             ...restartMessage(background, recovery, failure),
@@ -691,6 +692,7 @@ export const layer = (options?: Options) =>
       }): Effect.fn.Return<boolean> {
         const delivered = yield* input.notices
           .synthetic({
+            result: true,
             id: CodeModeJob.noticeID(input.call.runID),
             sessionID: input.sessionID,
             ...CodeModeJob.notice({ id: input.call.runID, status: "running" }),
@@ -908,6 +910,7 @@ export const layer = (options?: Options) =>
         sessionID: SessionSchema.ID,
         notices: Notices,
         reattached: ReadonlySet<string>,
+        pending: ReadonlyArray<Job.Background>,
       ) {
         const calls = runningShellCalls(yield* SessionHistory.incompleteAssistants(db, sessionID))
         if (calls.length === 0) return
@@ -922,6 +925,45 @@ export const layer = (options?: Options) =>
               callID: call.part.id,
             })
             if (!info) return
+            const job = pending.find(
+              (item) =>
+                item.recovery.kind === "shell" &&
+                item.recovery.sessionID === sessionID &&
+                item.recovery.shellID === info.id,
+            )
+            // Acknowledging a completed job deletes its row, but its admitted or delivered notice remains durable.
+            const notice =
+              info.metadata.bridged === true && !job
+                ? ((yield* db
+                    .select({ id: SessionInboxTable.id })
+                    .from(SessionInboxTable)
+                    .where(
+                      and(
+                        eq(SessionInboxTable.session_id, sessionID),
+                        eq(SessionInboxTable.type, "synthetic"),
+                        sql`json_extract(${SessionInboxTable.payload}, '$.metadata.source') = 'shell'`,
+                        sql`json_extract(${SessionInboxTable.payload}, '$.metadata.shellID') = ${info.id}`,
+                        sql`json_extract(${SessionInboxTable.payload}, '$.metadata.jobID') = ${info.id}`,
+                      ),
+                    )
+                    .get()
+                    .pipe(Effect.orDie)) ??
+                  (yield* db
+                    .select({ id: SessionMessageTable.id })
+                    .from(SessionMessageTable)
+                    .where(
+                      and(
+                        eq(SessionMessageTable.session_id, sessionID),
+                        eq(SessionMessageTable.type, "synthetic"),
+                        sql`json_extract(${SessionMessageTable.data}, '$.metadata.source') = 'shell'`,
+                        sql`json_extract(${SessionMessageTable.data}, '$.metadata.shellID') = ${info.id}`,
+                        sql`json_extract(${SessionMessageTable.data}, '$.metadata.jobID') = ${info.id}`,
+                      ),
+                    )
+                    .get()
+                    .pipe(Effect.orDie)))
+                : undefined
+            if (info.metadata.bridged === true && !job && !notice) return
             const result = ShellTool.backgroundToolResult(info)
             if (!isReadonlyArrayNonEmpty(result.content)) return
             yield* bus.publish(SessionEvent.Tool.Success, {
@@ -935,6 +977,8 @@ export const layer = (options?: Options) =>
             // Backgrounded but stopped before the call was settled: its job row was already reattached (and, for a
             // command that already finished, may even be done).
             if (reattached.has(info.id)) return
+            if (job && job.status !== "running") return
+            if (notice) return
             yield* ShellTool.reattach({
               shell,
               jobs,
@@ -1164,11 +1208,35 @@ export const layer = (options?: Options) =>
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
           const deadSessions = new Map<SessionSchema.ID, SessionSchema.Info>()
-          for (const sessionID of yield* store.listSuspended()) {
+          const claimed = yield* store.listSuspended()
+          for (const sessionID of claimed) {
             if (active.has(sessionID) || !(yield* isDeadWorkerTree(sessionID))) continue
             const session = yield* store.get(sessionID)
             if (session) deadSessions.set(sessionID, session)
           }
+          // Stop foreground commands started through an ACP bridge while their owners' claims still name them: the
+          // agent that waited on them is gone.
+          const backgroundShells = new Set(
+            allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
+          )
+          const bridgeOwners = new Set(claimed)
+          for (const { status, recovery } of pending)
+            if (status === "running" && recovery.kind === "subagent") bridgeOwners.add(recovery.childSessionID)
+          yield* Effect.forEach(
+            [...bridgeOwners].filter((id) => !active.has(id) && !deadSessions.has(id)),
+            Effect.fnUntraced(function* (sessionID) {
+              const shell = yield* shellOf(sessionID)
+              if (!shell) return
+              const orphaned = (yield* shell.list()).filter(
+                (info) =>
+                  info.metadata.sessionID === sessionID &&
+                  info.metadata.bridged === true &&
+                  !backgroundShells.has(info.id),
+              )
+              yield* Effect.forEach(orphaned, (info) => stopAndReleaseShell(shell, info.id), { discard: true })
+            }),
+            { discard: true },
+          )
           // Phase 1: abandon subtrees under a deleted root before recovery can touch them. Dead
           // agent() children await Code Mode recovery below, where kept agent() children are known.
           const keep = new Set([
@@ -1493,7 +1561,9 @@ export const layer = (options?: Options) =>
               new Set([...suspended, ...codeModeSessions]),
               (sessionID) =>
                 Effect.suspend(() =>
-                  suspended.has(sessionID) ? settleBackgroundedCalls(sessionID, notices, reattached) : Effect.void,
+                  suspended.has(sessionID)
+                    ? settleBackgroundedCalls(sessionID, notices, reattached, pending)
+                    : Effect.void,
                 ).pipe(
                   Effect.catch((error) =>
                     Effect.logWarning("failed to settle backgrounded shell calls", { sessionID, error }),

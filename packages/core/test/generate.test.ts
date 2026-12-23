@@ -7,6 +7,12 @@ import { TestLLM } from "@opencode/ai/testing"
 import { AISDK } from "@opencode/core/aisdk"
 import { App } from "@opencode/core/app"
 import { Credential } from "@opencode/core/credential"
+import { AbsolutePath } from "@opencode/core/schema"
+import { location } from "./fixture/location"
+import { Environment } from "@opencode/core/environment/index"
+import { Flag } from "@opencode/core/flag"
+import { Location } from "@opencode/core/location"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { Generate } from "@opencode/core/generate"
 import { Integration } from "@opencode/core/integration"
 import { IntegrationConnection } from "@opencode/core/integration/connection"
@@ -82,12 +88,20 @@ const resolver = ModelResolver.layer.pipe(
 )
 const aiHttp = (http: Layer.Layer<HttpClient.HttpClient>) =>
   Layer.effect(AIHttpClient, Effect.service(HttpClient.HttpClient)).pipe(Layer.provide(http))
-const generateDeps = Layer.mergeAll(App.layer(), models, aiHttp(FetchHttpClient.layer))
-const it = testEffect(Generate.layer.pipe(Layer.provide(Layer.mergeAll(resolver, client, generateDeps))))
-const resolverIt = testEffect(resolver)
-const retryIt = testEffect(
-  Generate.layer.pipe(Layer.provideMerge(Layer.mergeAll(resolver, TestLLM.layer(), generateDeps))),
+const generation = Generate.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      Layer.succeed(Environment.Service, Environment.bare()),
+      Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(process.cwd()) }))),
+      Flag.testLayer(),
+      AcpBackend.layer(),
+    ),
+  ),
 )
+const generateDeps = Layer.mergeAll(App.layer(), models, aiHttp(FetchHttpClient.layer))
+const it = testEffect(generation.pipe(Layer.provide(Layer.mergeAll(resolver, client, generateDeps))))
+const resolverIt = testEffect(resolver)
+const retryIt = testEffect(generation.pipe(Layer.provideMerge(Layer.mergeAll(resolver, TestLLM.layer(), generateDeps))))
 
 it.effect("loads dynamic AI SDK models", () =>
   Effect.gen(function* () {
@@ -270,7 +284,7 @@ testEffect(Layer.empty).effect("attributes each stateless completion without cre
       }
     }).pipe(
       Effect.provide(
-        Generate.layer.pipe(Layer.provide(Layer.mergeAll(App.layer(), resolver, native, models, aiHttp(http)))),
+        generation.pipe(Layer.provide(Layer.mergeAll(App.layer(), resolver, native, models, aiHttp(http)))),
       ),
     )
     expect(sessions).toHaveLength(2)
@@ -636,7 +650,7 @@ describe("image and decision generation", () => {
     Layer.provide(Layer.mergeAll(mediaProviders, mediaModels, mediaIntegrations, noIdentities, npm, aisdk)),
   )
   const mediaIt = testEffect(
-    Generate.layer.pipe(
+    generation.pipe(
       Layer.provide(
         Layer.mergeAll(App.layer(), mediaResolver, AI.layer.pipe(Layer.provide(http)), mediaModels, aiHttp(http)),
       ),
@@ -1217,8 +1231,9 @@ describe("image and decision generation", () => {
       expect(JSON.stringify(body.messages[0])).toContain("The spoken language is zh.")
       expect(JSON.stringify(body.messages[0])).toContain("<transcription-context>")
       expect(JSON.stringify(body.messages[0])).toContain("Product name: OpenCode")
-      const content = (body.messages[1] as { content: ReadonlyArray<{ readonly type: string } & Record<string, unknown>> })
-        ?.content
+      const content = (
+        body.messages[1] as { content: ReadonlyArray<{ readonly type: string } & Record<string, unknown>> }
+      )?.content
       expect(content).toHaveLength(1)
       expect(content?.map((part) => part.type)).toEqual(["input_audio"])
       expect(content?.[0]).toEqual({
@@ -1291,9 +1306,7 @@ describe("image and decision generation", () => {
       requests.length = 0
       const generate = yield* Generate.Service
       const audio = { data: Buffer.from(WAV).toString("base64"), mime: "audio/wav" }
-      const error = yield* generate
-        .transcription({ model: ref("lalm", "chat-audio-blocked"), audio })
-        .pipe(Effect.flip)
+      const error = yield* generate.transcription({ model: ref("lalm", "chat-audio-blocked"), audio }).pipe(Effect.flip)
       expect(error).toMatchObject({
         _tag: "Generate.ProviderRequestError",
         reason: "content_filter",
@@ -1359,7 +1372,7 @@ describe("queued image retry safety", () => {
     const resolver = ModelResolver.layer.pipe(
       Layer.provide(Layer.mergeAll(providers, models, integrations, noIdentities, npm, aisdk)),
     )
-    return Generate.layer.pipe(
+    return generation.pipe(
       Layer.provide(Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http))),
     )
   }
@@ -1392,39 +1405,41 @@ describe("queued image retry safety", () => {
     }),
   )
 
-  testEffect(Layer.empty).effect("retries a queued image initial submit that failed with 503 before being accepted", () =>
-    Effect.gen(function* () {
-      let submits = 0
-      const firstRequest = yield* Deferred.make<void>()
-      const layer = makeLayer(firstRequest, (request) => {
-        if (request.method === "POST" && request.url.endsWith("/v1beta/interactions")) {
-          submits++
-          if (submits === 1) return Response.json({ error: { message: "Overloaded" } }, { status: 503 })
-          return Response.json({ id: "int_ok", status: "in_progress" })
-        }
-        return Response.json({
-          id: "int_ok",
-          status: "completed",
-          steps: [
-            {
-              type: "model_output",
-              content: [{ type: "image", mime_type: "image/png", data: Buffer.from(PNG).toString("base64") }],
-            },
-          ],
+  testEffect(Layer.empty).effect(
+    "retries a queued image initial submit that failed with 503 before being accepted",
+    () =>
+      Effect.gen(function* () {
+        let submits = 0
+        const firstRequest = yield* Deferred.make<void>()
+        const layer = makeLayer(firstRequest, (request) => {
+          if (request.method === "POST" && request.url.endsWith("/v1beta/interactions")) {
+            submits++
+            if (submits === 1) return Response.json({ error: { message: "Overloaded" } }, { status: 503 })
+            return Response.json({ id: "int_ok", status: "in_progress" })
+          }
+          return Response.json({
+            id: "int_ok",
+            status: "completed",
+            steps: [
+              {
+                type: "model_output",
+                content: [{ type: "image", mime_type: "image/png", data: Buffer.from(PNG).toString("base64") }],
+              },
+            ],
+          })
         })
-      })
-      const fiber = yield* Effect.gen(function* () {
-        const generate = yield* Generate.Service
-        return yield* generate.image({
-          model: Ref.make({ providerID: Provider.ID.make("google"), id: ID.make("gemini-nano-banana-3") }),
-          prompt: "A lighthouse",
-        })
-      }).pipe(Effect.provide(layer), Effect.forkChild({ startImmediately: true }))
+        const fiber = yield* Effect.gen(function* () {
+          const generate = yield* Generate.Service
+          return yield* generate.image({
+            model: Ref.make({ providerID: Provider.ID.make("google"), id: ID.make("gemini-nano-banana-3") }),
+            prompt: "A lighthouse",
+          })
+        }).pipe(Effect.provide(layer), Effect.forkChild({ startImmediately: true }))
 
-      const result = yield* driveClock(fiber, firstRequest, 10)
-      expect(submits).toBe(2)
-      expect(result.images).toHaveLength(1)
-    }),
+        const result = yield* driveClock(fiber, firstRequest, 10)
+        expect(submits).toBe(2)
+        expect(result.images).toHaveLength(1)
+      }),
   )
 
   testEffect(Layer.empty).effect("continues retrying transient 503 failures on inline image routes", () =>
@@ -1490,50 +1505,51 @@ describe("queued transcription retry safety", () => {
     )
     const resolver = queued
       ? Layer.mock(ModelResolver.Service, {
-          resolveTranscription: (ref) =>
-            Effect.succeed(assemblyai({ apiKey: "assemblyai-key" }).transcription(ref.id)),
+          resolveTranscription: (ref) => Effect.succeed(assemblyai({ apiKey: "assemblyai-key" }).transcription(ref.id)),
         })
       : ModelResolver.layer.pipe(
           Layer.provide(Layer.mergeAll(providers, models, integrations, noIdentities, npm, aisdk)),
         )
-    return Generate.layer.pipe(
+    return generation.pipe(
       Layer.provide(Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http))),
     )
   }
   const audio = { data: Buffer.from(WAV).toString("base64"), mime: "audio/wav" }
 
-  testEffect(Layer.empty).effect("does not resubmit a queued transcription job when a later status poll fails with 503", () =>
-    Effect.gen(function* () {
-      let submits = 0
-      let polls = 0
-      const firstRequest = yield* Deferred.make<void>()
-      const layer = makeLayer(
-        firstRequest,
-        (request) => {
-          if (request.method === "POST" && request.url.endsWith("/v2/upload"))
-            return Response.json({ upload_url: "https://cdn.assemblyai.com/upload/u1" })
-          if (request.method === "POST" && request.url.endsWith("/v2/transcript")) {
-            submits++
-            return Response.json({ id: `tr_${submits}`, status: "queued" })
-          }
-          polls++
-          return Response.json({ error: "Service unavailable" }, { status: 503 })
-        },
-        true,
-      )
-      const fiber = yield* Effect.gen(function* () {
-        const generate = yield* Generate.Service
-        return yield* generate.transcription({
-          model: Ref.make({ providerID: Provider.ID.make("assemblyai"), id: ID.make("universal-2") }),
-          audio,
-        })
-      }).pipe(Effect.provide(layer), Effect.flip, Effect.forkChild({ startImmediately: true }))
+  testEffect(Layer.empty).effect(
+    "does not resubmit a queued transcription job when a later status poll fails with 503",
+    () =>
+      Effect.gen(function* () {
+        let submits = 0
+        let polls = 0
+        const firstRequest = yield* Deferred.make<void>()
+        const layer = makeLayer(
+          firstRequest,
+          (request) => {
+            if (request.method === "POST" && request.url.endsWith("/v2/upload"))
+              return Response.json({ upload_url: "https://cdn.assemblyai.com/upload/u1" })
+            if (request.method === "POST" && request.url.endsWith("/v2/transcript")) {
+              submits++
+              return Response.json({ id: `tr_${submits}`, status: "queued" })
+            }
+            polls++
+            return Response.json({ error: "Service unavailable" }, { status: 503 })
+          },
+          true,
+        )
+        const fiber = yield* Effect.gen(function* () {
+          const generate = yield* Generate.Service
+          return yield* generate.transcription({
+            model: Ref.make({ providerID: Provider.ID.make("assemblyai"), id: ID.make("universal-2") }),
+            audio,
+          })
+        }).pipe(Effect.provide(layer), Effect.flip, Effect.forkChild({ startImmediately: true }))
 
-      const error = yield* driveClock(fiber, firstRequest)
-      expect(error).toMatchObject({ _tag: "Generate.ProviderRequestError", reason: "overloaded", status: 503 })
-      expect(submits).toBe(1)
-      expect(polls).toBeGreaterThanOrEqual(1)
-    }),
+        const error = yield* driveClock(fiber, firstRequest)
+        expect(error).toMatchObject({ _tag: "Generate.ProviderRequestError", reason: "overloaded", status: 503 })
+        expect(submits).toBe(1)
+        expect(polls).toBeGreaterThanOrEqual(1)
+      }),
   )
 
   testEffect(Layer.empty).effect("retries a queued transcription initial upload that failed with 503", () =>

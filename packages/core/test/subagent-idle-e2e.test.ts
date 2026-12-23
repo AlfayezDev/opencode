@@ -5,6 +5,7 @@ import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -65,6 +66,7 @@ const pluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    AcpBackend.node,
     Agent.node,
     Config.node,
     Environment.node,

@@ -60,6 +60,8 @@ import {
   primitiveInputSummary,
   toolDisplayContent,
   toolDisplayMetadata,
+  toolDisplayTitle,
+  toolDisplayInput,
   type ExecuteCall,
 } from "../../util/tool-display"
 import { DialogExecute } from "./dialog-execute"
@@ -237,7 +239,9 @@ export function Session(props: {
     )
   })
   const promptedPermissions = createMemo(() =>
-    local.permission.mode === "autoaccept" ? permissions().filter((request) => request.metadata?.required === true) : permissions(),
+    local.permission.mode === "autoaccept"
+      ? permissions().filter((request) => request.metadata?.required === true)
+      : permissions(),
   )
   // The shown request stays until it is answered, so a newer one can't take its place under the cursor.
   const promptedPermission = createMemo((previous?: PermissionRequest) => {
@@ -730,11 +734,23 @@ export function Session(props: {
     restore()
   }
 
+  let configErrorShown = false
   createEffect(() => {
     const current = prompt()
-    if (sent || !current || !synced() || !local.model.ready || !local.model.catalogReady) return
-    if (!local.agent.current() || !local.model.current()) return
+    if (sent || !current || !synced() || !local.model.ready) return
     if (!args.prompt || route.prompt?.text !== args.prompt || current.current.text !== args.prompt) return
+    if (!local.model.current() && currentLocation.configError) {
+      if (!configErrorShown) {
+        configErrorShown = true
+        toast.show({
+          variant: "error",
+          message: "Failed to load project configuration; select a model manually or retry.",
+        })
+      }
+      return
+    }
+    if (!local.model.catalogReady) return
+    if (!local.agent.current() || !local.model.current()) return
     sent = true
     current.submit()
   })
@@ -1026,7 +1042,12 @@ export function Session(props: {
       },
     )
   })
-  const findIndex = createMemo(() => Math.max(0, findList().findIndex((match) => sameFindMatch(match, findSelected()))))
+  const findIndex = createMemo(() =>
+    Math.max(
+      0,
+      findList().findIndex((match) => sameFindMatch(match, findSelected())),
+    ),
+  )
   const findCurrent = () => findList()[findIndex()]
   // The match a reveal is waiting for, and where a part last rendered the current match.
   let findSeek: FindMatch | undefined
@@ -1589,7 +1610,9 @@ export function Session(props: {
       },
       run: () => {
         const lastAssistantMessage = messagesBeforeRevert().findLast(
-          (msg) => msg.type === "assistant" || (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
+          (msg) =>
+            msg.type === "assistant" ||
+            (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
         )
         if (!lastAssistantMessage) {
           toast.show({ message: "No assistant messages found", variant: "error" })
@@ -1926,9 +1949,7 @@ export function Session(props: {
                   onMouseOut={() => setLatestHovered(false)}
                   onMouseUp={toBottom}
                 >
-                  <text
-                    fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}
-                  >
+                  <text fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}>
                     Jump to latest ↓
                   </text>
                 </box>
@@ -1974,12 +1995,7 @@ export function Session(props: {
                     }}
                   </Show>
                 </Match>
-                <Match
-                  when={
-                    session() &&
-                    currentLocation.error?.location.directory === session()!.location.directory
-                  }
-                >
+                <Match when={session() && currentLocation.error?.location.directory === session()!.location.directory}>
                   <SessionLocationMissing
                     directory={session()!.location.directory}
                     projectID={session()!.projectID}
@@ -2172,8 +2188,9 @@ function TurnTokenUsage(props: {
             <span>
               : {summary().count} {summary().count === 1 ? "step" : "steps"} · latest:{" "}
               {summary().latestNewTokens.toLocaleString()} new · {summary().latestCached.toLocaleString()} cached
-              {summary().latestCacheHit && summary().latestCacheHit !== "—" ? ` (${summary().latestCacheHit})` : ""} ·{" "}
-              {summary().latestTotal.toLocaleString()} total
+              {summary().latestCacheHit && summary().latestCacheHit !== "—"
+                ? ` (${summary().latestCacheHit})`
+                : ""} · {summary().latestTotal.toLocaleString()} total
             </span>
             <Show when={summary().reuseDrops > 0}>
               <span style={{ fg: theme.text.feedback.warning.base }}>
@@ -3019,7 +3036,9 @@ function ToolPart(props: { part: SessionMessageAssistantTool; messageID: string;
       return toolDisplayMetadata(props.part.state)
     },
     get input() {
-      return typeof props.part.state.input === "string" ? {} : props.part.state.input
+      return typeof props.part.state.input === "string"
+        ? {}
+        : toolDisplayInput(props.part.name, props.part.state.input, toolDisplayMetadata(props.part.state))
     },
     get output() {
       if (props.part.state.status === "streaming") return undefined
@@ -3185,6 +3204,7 @@ type ToolProps = {
 }
 function GenericTool(props: ToolProps) {
   const theme = useTheme()
+  const title = createMemo(() => toolDisplayTitle(props.tool, props.metadata))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
   const [expanded, setExpanded] = createSignal(false)
@@ -3196,12 +3216,12 @@ function GenericTool(props: ToolProps) {
       <InlineTool
         icon={props.part.state.status === "error" ? "✗" : "✓"}
         complete={props.part.state.status === "completed"}
-        pending={props.tool}
+        pending={title() ?? props.tool}
         spinner={loading()}
         part={props.part}
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
       >
-        {genericToolSummary(props.tool, props.input)}
+        {title() ?? genericToolSummary(props.tool, props.input)}
       </InlineTool>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
@@ -3383,9 +3403,7 @@ function BlockTool(props: BlockToolProps) {
               <Show
                 when={props.spinner}
                 fallback={
-                  <text
-                    fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}
-                  >
+                  <text fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}>
                     {title()}
                   </text>
                 }
@@ -3585,11 +3603,7 @@ function ShellDisplay(props: {
           <Show
             when={isRunning()}
             fallback={
-              <text
-                fg={theme.text.base}
-                wrapMode={expanded() ? "word" : "char"}
-                maxHeight={expanded() ? undefined : 2}
-              >
+              <text fg={theme.text.base} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2}>
                 {limitedInput()}
               </text>
             }
@@ -3690,15 +3704,15 @@ function Read(props: ToolProps) {
         Read {pathFormatter.format(stringValue(props.input.path))}
         <Show when={props.input.offset !== undefined || props.input.limit !== undefined}>
           :{finiteNumber(props.input.offset) || 1}-
-          {props.input.limit ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1 : ""}
+          {props.input.limit
+            ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1
+            : ""}
         </Show>
       </InlineTool>
       <For each={loaded()}>
         {(filepath) => (
           <box paddingLeft={3}>
-            <text fg={theme.text.muted}>
-              ↳ Loaded {pathFormatter.format(filepath)}
-            </text>
+            <text fg={theme.text.muted}>↳ Loaded {pathFormatter.format(filepath)}</text>
           </box>
         )}
       </For>

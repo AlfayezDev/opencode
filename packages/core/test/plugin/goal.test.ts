@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from "effect"
 import { AIError, type LLMRequest, Message } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -17,6 +18,7 @@ import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Goal } from "@opencode/schema/goal"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -31,7 +33,7 @@ const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Working on it", "work")
 const it = testEffect(
   Layer.merge(
     llmLayer,
-    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node]), [
+    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Bus.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -72,9 +74,18 @@ describe("goal plugin", () => {
         '```json\n{"verdict":"done","reason":"All 12 tests pass."}\n```',
       )
       yield* serve(verdicts.respond)
-
+      const bus = yield* Bus.Service
+      const enqueued = yield* bus.subscribe([SessionEvent.InboxEnqueued]).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkScoped({ startImmediately: true }),
+      )
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "  Make the test suite pass  " })
       yield* sessions.wait(session.id)
+      const kickoff = Array.from(yield* Fiber.join(enqueued))[0]
+      expect(kickoff).toMatchObject({ data: { item: { type: "synthetic" } } })
+      expect(kickoff).not.toHaveProperty("data.item.payload.wake")
 
       expect(verdicts.asked()).toBe(2)
       expect(yield* goal(session.id)).toMatchObject({

@@ -3,8 +3,12 @@ import path from "node:path"
 import { expect } from "bun:test"
 import { Config } from "@opencode/core/config"
 import { Generate } from "@opencode/core/generate"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
+import { Provider } from "@opencode/schema/provider"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Effect, Layer, Predicate, Stream } from "effect"
+import { antigravityBackend } from "../../core/src/plugin/provider/antigravity/backend"
+import { profileEnv } from "../../core/src/plugin/provider/antigravity/profile"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "../src/fetch"
@@ -237,6 +241,87 @@ it.live("rejects unknown image, decision and transcription models and duplicate 
     const duplicate = yield* post("decisions", { model, input: [], questions: [question, question] })
     expect(duplicate.status).toBe(400)
   }),
+)
+
+it.live(
+  "returns HTTP 503 without launching agy when an isolated Antigravity profile has conflicting storage markers",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-generate-acp-503-")))
+      const profileHome = path.join(tmp.path, "profile")
+      const gemini = path.join(profileHome, ".gemini")
+      const app = path.join(gemini, "antigravity-cli")
+      yield* Effect.promise(() => fs.mkdir(app, { recursive: true }))
+      yield* Effect.promise(() =>
+        Promise.all([
+          fs.writeFile(
+            path.join(tmp.path, "opencode.json"),
+            JSON.stringify({
+              experimental: { acp_generate_text: true },
+              providers: {
+                antigravity: {
+                  package: "",
+                  models: {
+                    "gemini-4-neon": {},
+                  },
+                },
+              },
+            }),
+          ),
+          fs.writeFile(path.join(gemini, "antigravity-unified-session"), ""),
+          fs.writeFile(path.join(app, "antigravity-oauth-token"), "stale-plain"),
+        ]),
+      )
+      let launched = false
+      const descriptor: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        resolve: () => ({ modelID: "gemini-4-neon" }),
+        connect: async () => {
+          launched = true
+          throw new Error("unexpected agy launch")
+        },
+      }
+      const backends = Layer.succeed(
+        AcpBackend.Service,
+        AcpBackend.Service.of({
+          get: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity ? descriptor : undefined),
+          getById: (id) => Effect.succeed(id === descriptor.id ? descriptor : undefined),
+          list: () => Effect.succeed([descriptor]),
+          has: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
+          owns: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
+          account: () => Effect.succeed({ key: "ambiguous", env: profileEnv(profileHome) }),
+          persistedAccountKey: () => Effect.succeed("ambiguous"),
+          withAccountLock: (_providerID, effect) => effect,
+        }),
+      )
+      const handler = yield* ServerFetch.make(
+        {
+          database: { path: ":memory:" },
+          config: { directory: tmp.path },
+          fs: { filewatcher: false },
+          models: { fetch: false },
+        },
+        { overrides: [AcpBackend.node.replace(backends)] },
+      )
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request("http://opencode.local/api/experimental/generate/text", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model: { providerID: "antigravity", id: "gemini-4-neon" },
+              prompt: "rename this session",
+            }),
+          }),
+        ),
+      )
+      expect(launched).toBe(false)
+      expect(response.status).toBe(503)
+      expect(yield* Effect.promise(() => response.json())).toMatchObject({
+        _tag: "ServiceUnavailableError",
+        message: "Cannot safely select Antigravity login with conflicting storage markers",
+      })
+    }),
 )
 
 function request(handler: (request: Request) => Promise<Response>, url: URL) {

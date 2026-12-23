@@ -79,6 +79,7 @@ import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { DialogExternalSessionList } from "./component/dialog-external-session-list"
 import { DialogOpen, DialogOpenKey, moveOpenSession } from "./component/dialog-open"
 import { SessionTabs } from "./component/session-tabs"
 import { clampSessionTabsWidth, sessionTabsFitVertically, SESSION_SIDEBAR_WIDTH } from "./ui/layout"
@@ -98,6 +99,7 @@ import { ArgsProvider, useArgs, type Args } from "./context/args"
 import { openUrl } from "@opencode/util/open"
 import { PromptRefProvider, usePromptRef } from "./context/prompt"
 import { Config, ConfigProvider, useConfig } from "./config"
+import { useAcpExternalSessions } from "./config/flag"
 import { newSessionLocation } from "./config/new-session-location"
 import { UpdateNotificationProvider, useUpdateNotification, type UpdateSource } from "./context/update-notification"
 import { PluginProvider, usePlugin, type PackageSource } from "./plugin/context"
@@ -497,6 +499,7 @@ function App() {
   const app = useTuiApp()
   const startup = useTuiStartup()
   const config = useConfig()
+  const acpExternalSessions = useAcpExternalSessions()
   const devtools = createMemo(() => config.data.debug?.devtools ?? app.channel === "local")
   const route = useRoute()
   const dimensions = useTerminalDimensions()
@@ -824,6 +827,18 @@ function App() {
           dialog.replace(() => <DialogSessionList />)
         },
       },
+      ...(acpExternalSessions()
+        ? [
+            {
+              name: "session.external",
+              title: "Open external ACP session",
+              category: "Session",
+              run: () => {
+                dialog.replace(() => <DialogExternalSessionList />)
+              },
+            },
+          ]
+        : []),
       {
         name: "session.new",
         title: "New session",

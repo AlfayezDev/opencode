@@ -127,11 +127,25 @@ class ModelConfig extends Schema.Class<ModelConfig>("Config.Model")({
   limit: Limit.pipe(optional),
 }) {}
 
+export const Acp = Schema.Struct({
+  command: Schema.TupleWithRest(Schema.Tuple([Schema.NonEmptyString]), [Schema.String]).annotate({
+    description: "Executable and arguments used to launch an ACP agent over stdio.",
+  }),
+  env: Schema.Record(Schema.String, Schema.String).pipe(optional).annotate({
+    description:
+      "Optional non-secret environment variables merged into the spawned ACP agent process (readable via /api/config; pass secrets through the server process environment).",
+  }),
+}).annotate({ identifier: "Config.Provider.Acp" })
+export type Acp = typeof Acp.Type
+
 export class Info extends Schema.Class<Info>("Config.Provider")({
   canonical: Provider.ID.pipe(optional),
   name: Schema.String.pipe(optional),
   env: Schema.String.pipe(Schema.Array, optional),
   package: Schema.String.pipe(optional),
+  acp: Acp.pipe(optional).annotate({
+    description: "Configure a trusted local ACP (Agent Client Protocol) agent binary for this provider.",
+  }),
   // Defaults for every model of this provider; model compatibility overrides individual fields.
   compatibility: ProviderCompatibility.pipe(optional),
   ...Overlays,

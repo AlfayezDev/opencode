@@ -2,8 +2,8 @@ export * as SessionTitle from "./title.js"
 
 import { isDeepStrictEqual } from "node:util"
 import { AI, Message, SystemPart } from "@opencode/ai/effect"
-import type { Agent } from "@opencode/schema/agent"
-import { Context, Data, DateTime, Effect, Layer, Stream } from "effect"
+import { Agent } from "../agent.js"
+import { Context, Data, DateTime, Effect, Layer, Option, Stream } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -13,10 +13,17 @@ import { aiClient } from "../effect/app-node-platform.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionRunnerModel } from "./runner/model.js"
+import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
 import { SessionStore } from "./store.js"
+import { AcpBackend } from "./acp/backend.js"
+import { generateTitle } from "./acp/title.js"
+import { Environment } from "../environment/index.js"
+import { Environments } from "../environments.js"
+import { Flag } from "../flag.js"
+import { Model } from "../model.js"
+import { SessionCwd } from "./cwd.js"
 
 const MAX_LENGTH = 100
 const MAX_CONTEXT_LENGTH = 8_000
@@ -52,10 +59,17 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const agents = yield* Agent.Service
     const llm = yield* AI.Service
     const context = yield* SessionContext.Service
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
+    const backends = yield* AcpBackend.Service
+    const environment = yield* Environment.Service
+    const flags = yield* Flag.Service
+    const models = yield* Model.Service
+    const runnerModel = yield* SessionRunnerModel.Service
+    const cwd = yield* SessionCwd.make
     // Generations in flight per session; a rename committed meanwhile marks them stale, even when it keeps the same text.
     const inFlight = new Map<SessionSchema.ID, Set<{ renamed: boolean }>>()
     // Location layers are rebuilt; remove the projector with this layer so it does not outlive it.
@@ -129,6 +143,51 @@ export const layer = Layer.effect(
         .find((line) => line.length > 0)
     })
 
+    const resolvedSessionModel = Effect.fnUntraced(function* (session: SessionSchema.Info) {
+      if (session.model) return session.model
+      const picked = yield* runnerModel.select(session, models.available).pipe(Effect.orElseSucceed(() => undefined))
+      if (!picked) return undefined
+      return Model.Ref.make({
+        providerID: picked.info.providerID,
+        id: picked.info.id,
+        ...(picked.variant === undefined ? {} : { variant: picked.variant }),
+      })
+    })
+
+    const acpTitle = Effect.fnUntraced(function* (
+      session: SessionSchema.Info,
+      prompt: string,
+      explicitModel?: Model.Ref,
+    ) {
+      const model =
+        explicitModel ?? (yield* agents.get(Agent.ID.make("title")))?.model ?? (yield* resolvedSessionModel(session))
+      if (!model) return { routed: false as const }
+      const info = yield* models.get(model.providerID, model.id)
+      const explicitAcp = explicitModel ? yield* backends.owns(model.providerID, info?.package) : false
+      const skip = () => (explicitAcp ? { routed: true as const, title: undefined } : { routed: false as const })
+      if (session.parentID || !environment.local) return skip()
+      const active = yield* cwd.current(session.id)
+      if (active && !active.environment.local) return skip()
+      const backend = yield* backends.get(model.providerID, Option.some(flags), info?.package)
+      if (!backend?.withTextProfile) return skip()
+      const available = yield* models.available()
+      const target = backend.resolve(
+        available.filter((item) => !item.package),
+        model,
+        session.location.directory,
+      )
+      if (!target) return { routed: true as const, title: undefined }
+      const account = yield* backends.account(backend, "text")
+      const title = yield* generateTitle({
+        backend,
+        modelID: target.modelID,
+        account,
+        cwd: active?.absolute ?? session.location.directory,
+        prompt,
+      })
+      return { routed: true as const, title }
+    })
+
     const generate = Effect.fn("SessionTitle.generate")(function* (sessionID: SessionSchema.ID) {
       const watch = yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -171,13 +230,24 @@ export const layer = Layer.effect(
             Effect.orElseSucceed(() => messagePrompt(firstUser.text, currentTitle)),
           )
         : messagePrompt(firstUser.text)
-      const selection = yield* context.selectTitle(session)
-      if (!selection) return
-      const title =
-        (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
-        (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
-          ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
-          : undefined)
+      const titleAgent = yield* agents.get(Agent.ID.make("title"))
+      const explicitAcp = titleAgent?.model ? yield* acpTitle(session, text, titleAgent.model) : undefined
+      const title = explicitAcp?.routed
+        ? explicitAcp.title
+        : yield* Effect.gen(function* () {
+            const selection = yield* context.selectTitle(session)
+            if (selection) {
+              return (
+                (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
+                (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
+                  ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
+                  : undefined)
+              )
+            }
+            if (titleAgent?.model) return undefined
+            const result = yield* acpTitle(session, text)
+            return result.routed ? result.title : undefined
+          })
       if (!title) return
       const expectedSequence = (yield* Bus.latestSequence(db, sessionID)) + 1
       const current = yield* store.get(sessionID)
@@ -200,5 +270,18 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, aiClient, SessionContext.node, SessionStore.node, Database.node],
+  deps: [
+    Agent.node,
+    Bus.node,
+    aiClient,
+    SessionContext.node,
+    SessionStore.node,
+    Database.node,
+    AcpBackend.node,
+    Environment.node,
+    Environments.node,
+    Flag.node,
+    Model.node,
+    SessionRunnerModel.node,
+  ],
 })

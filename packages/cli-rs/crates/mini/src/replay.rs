@@ -9,7 +9,7 @@ use opencode_api::generated::{
     ExperimentalSessionWaitInput, MessageListInput, MessageListInputOrder, ModelDefaultInput, PromptFileAttachment,
     PromptFileSource, PromptSkillAttachment, SessionID, SessionInboxInfo, SessionInboxItem, SessionInboxListInput,
     SessionInboxUser, SessionInterruptInput, SessionMessageAssistant,
-    SessionMessageAssistantContentItem as ContentItem, SessionMessageAssistantToolState,
+    SessionMessageAssistantContentItem as ContentItem, SessionMessageAssistantFinish, SessionMessageAssistantToolState,
     SessionMessageAssistantToolState as ToolPartState, SessionMessageAssistantToolTime, SessionMessageCompaction,
     SessionMessageShellExit, SessionMessageShellOutput, SessionMessageToolStateCompleted, SessionMessageToolStateError,
     SessionMessageToolStateRunning, SessionMessageToolStateStreaming, SessionStructuredError, tag,
@@ -1179,6 +1179,13 @@ impl Transcript {
             }
             V2Event::SessionStepEnded(ended) => {
                 let data = &ended.data;
+                let omit_usage = data.finish == SessionMessageAssistantFinish::ToolCalls
+                    && data
+                        .native
+                        .as_ref()
+                        .and_then(|native| native.get("usageReported"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false);
                 let tokens = &data.tokens;
                 let total = tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
                 let cache_hit = (tokens.cache.read > 0.0)
@@ -1212,7 +1219,7 @@ impl Transcript {
                 });
                 Output {
                     commits: quiet,
-                    patch: Some(Patch { usage: Some(usage), step_usage: true, ..Patch::default() }),
+                    patch: (!omit_usage).then(|| Patch { usage: Some(usage), step_usage: true, ..Patch::default() }),
                     ..Output::default()
                 }
             }

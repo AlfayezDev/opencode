@@ -83,6 +83,7 @@ const client = TestAI.layer({
   generate: () => Effect.die("unused"),
 })
 const models = Layer.mock(SessionRunnerModel.Service)({
+  select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: (session) => {
     selections.push(session.model)
     return Effect.succeed(

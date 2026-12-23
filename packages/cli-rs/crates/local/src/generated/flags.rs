@@ -2,6 +2,11 @@
 
 /// Every feature flag, in registry order.
 pub const FLAGS: &[&str] = &[
+    "antigravity",
+    "acp_generate_text",
+    "acp_external_sessions",
+    "acp_mid_turn_steer",
+    "acp_tool_batch_split",
     "todo",
     "media_blob",
     "session_asset",

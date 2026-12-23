@@ -112,21 +112,24 @@ const modelLayer = Layer.succeed(
   SessionRunnerModel.Service,
   SessionRunnerModel.Service.of({
     select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-    resolve: (_session, _available, request) =>
-      Effect.succeed(
-        SessionRunnerModel.resolved(
-          languageModel({
-            id: request.agent,
-            provider: "test",
-            api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
-          }),
-          {
-            capabilities: { tools: true, input: ["text"], output: ["text"] },
-            cost: [],
-            limit: { context: 200_000, output: 32_000 },
-          },
-        ),
-      ),
+    resolve: (session, _available, request) =>
+      // ACP models only run session turns, so llm() must ask for a native one.
+      request.kind === "generate" && !request.nativeOnly
+        ? Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
+        : Effect.succeed(
+            SessionRunnerModel.resolved(
+              languageModel({
+                id: request.agent,
+                provider: "test",
+                api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+              }),
+              {
+                capabilities: { tools: true, input: ["text"], output: ["text"] },
+                cost: [],
+                limit: { context: 200_000, output: 32_000 },
+              },
+            ),
+          ),
   }),
 )
 

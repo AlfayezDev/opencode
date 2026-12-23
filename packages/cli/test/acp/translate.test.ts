@@ -79,6 +79,23 @@ type Row = {
 
 const rows: Row[] = [
   {
+    name: "ignores an earlier execution failure but handles this prompt's automatic compaction before delivery",
+    ctx: { compaction: true },
+    events: [
+      failed(root, providerError),
+      durableEvent("session.inbox.enqueued", {
+        sessionID: root,
+        inboxID: "msg_input",
+        item: { type: "user", payload: { text: "next" }, delivery: "steer" },
+      }),
+      durableEvent("session.execution.started", { sessionID: root }),
+      durableEvent("session.compaction.started", { sessionID: root, reason: "auto" }),
+      compaction.failed(providerError, "auto"),
+      failed(root, providerError),
+    ],
+    expected: { terminal: "failed", failure: "ACPServiceFailureError" },
+  },
+  {
     name: "ignores a session's events until its own input is delivered",
     events: [textDelta(root, "msg_early", "early"), delivered(root, "msg_other_input"), succeeded(root)],
     expected: { updates: [], terminal: undefined },
@@ -216,6 +233,11 @@ const rows: Row[] = [
     events: live(
       childCreated("ses_child", root, "Explore"),
       stepEnded("ses_child", "msg_child", { tokens: usage(500, 50) }),
+      ephemeralEvent("session.usage.updated", {
+        sessionID: "ses_child",
+        cost: 0,
+        tokens: usage(500, 50),
+      }),
       succeeded("ses_child"),
       stepEnded(root, "msg_root", { tokens: usage(20, 7) }),
       succeeded(root),
@@ -651,6 +673,105 @@ const rows: Row[] = [
         { sessionUpdate: "agent_message_chunk", messageId: "msg_a" },
         { sessionUpdate: "agent_thought_chunk", messageId: "msg_a:reasoning:1" },
       ],
+    },
+  },
+  {
+    name: "ignores a late refusal from a superseded step when the active steered step succeeds",
+    events: live(
+      durableEvent("session.step.started", {
+        sessionID: root,
+        assistantMessageID: "msg_1",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini" },
+        started: 1,
+      }),
+      durableEvent("session.step.started", {
+        sessionID: root,
+        assistantMessageID: "msg_2",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini" },
+        started: 2,
+      }),
+      durableEvent("session.step.failed", {
+        sessionID: root,
+        assistantMessageID: "msg_1",
+        error: { type: "provider.content-filter", message: "refused" },
+        finish: "content-filter",
+        tokens: usage(10, 5),
+      }),
+      stepEnded(root, "msg_2", { finish: "stop", tokens: usage(50, 15) }),
+      succeeded(root),
+    ),
+    expected: {
+      response: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+      },
+      failure: undefined,
+    },
+  },
+  {
+    name: "ignores a late provisional refusal from a superseded step even after the active step ends",
+    events: live(
+      durableEvent("session.step.started", {
+        sessionID: root,
+        assistantMessageID: "msg_1",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini" },
+        started: 1,
+      }),
+      durableEvent("session.step.started", {
+        sessionID: root,
+        assistantMessageID: "msg_2",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini" },
+        started: 2,
+      }),
+      stepEnded(root, "msg_1", { finish: "stop", tokens: usage(0, 0) }),
+      stepEnded(root, "msg_2", { finish: "stop", tokens: usage(50, 15) }),
+      durableEvent("session.step.failed", {
+        sessionID: root,
+        assistantMessageID: "msg_1",
+        error: { type: "provider.content-filter", message: "refused" },
+        finish: "content-filter",
+      }),
+      succeeded(root),
+    ),
+    expected: {
+      response: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 50, outputTokens: 15, totalTokens: 65 },
+      },
+      failure: undefined,
+    },
+  },
+  {
+    name: "ignores session-lifetime session.usage.updated totals so historical, idle, and out-of-order updates never inflate prompt usage",
+    events: live(
+      ephemeralEvent("session.usage.updated", {
+        sessionID: root,
+        cost: 0,
+        tokens: usage(900, 90),
+      }),
+      ephemeralEvent("session.usage.updated", {
+        sessionID: root,
+        cost: 0,
+        tokens: usage(930, 95),
+      }),
+      stepEnded(root, "msg_loaded", { finish: "stop", tokens: usage(30, 5) }),
+      ephemeralEvent("session.usage.updated", {
+        sessionID: root,
+        cost: 0,
+        tokens: usage(1030, 115),
+      }),
+      succeeded(root),
+    ),
+    expected: {
+      response: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 30, outputTokens: 5, totalTokens: 35 },
+      },
+      failure: undefined,
     },
   },
 ]

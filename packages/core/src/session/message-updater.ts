@@ -2,6 +2,7 @@ import { castDraft, produce, type WritableDraft } from "immer"
 import { absurd, DateTime, Effect, Schema } from "effect"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
+import { AcpFileRanges } from "./acp/mapping.js"
 
 export interface Adapter {
   readonly getAgent: () => Effect.Effect<SessionMessage.AgentSelected["agent"] | undefined>
@@ -235,17 +236,50 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               draft.time.firstToken = undefined
               draft.time.streamed = undefined
               draft.time.completed = undefined
-              if (event.data.snapshot) draft.snapshot = { ...draft.snapshot, start: event.data.snapshot }
+              draft.snapshot = event.data.snapshot ? { start: event.data.snapshot } : undefined
+              const ranges = Schema.decodeUnknownOption(AcpFileRanges)(event.metadata?.acpFileRanges)
+              if (ranges._tag === "Some") draft.metadata = { ...draft.metadata, acpFileRanges: ranges.value }
+              if (event.metadata?.acpStartSnapshotUnverified === true)
+                draft.metadata = { ...draft.metadata, acpStartSnapshotUnverified: true }
             }),
           )
           return
         }
+        const prevSnapMeta =
+          event.metadata &&
+          typeof event.metadata === "object" &&
+          "$acpPrevSnapshot" in event.metadata &&
+          event.metadata.$acpPrevSnapshot &&
+          typeof event.metadata.$acpPrevSnapshot === "object"
+            ? (event.metadata.$acpPrevSnapshot as {
+                readonly assistantMessageID?: string
+                readonly end?: unknown
+                readonly files?: unknown
+              })
+            : undefined
         const currentAssistant = yield* adapter.getCurrentAssistant()
         if (currentAssistant) {
           yield* adapter.updateAssistant(
             produce(currentAssistant, (draft) => {
               draft.retry = undefined
               draft.time.completed = created
+              if (
+                prevSnapMeta &&
+                prevSnapMeta.assistantMessageID === currentAssistant.id &&
+                draft.snapshot?.start &&
+                typeof prevSnapMeta.end === "string"
+              ) {
+                const prevFiles = Array.isArray(prevSnapMeta.files)
+                  ? prevSnapMeta.files.filter((file): file is string => typeof file === "string")
+                  : undefined
+                draft.snapshot = castDraft({
+                  start: draft.snapshot.start,
+                  end: prevSnapMeta.end as typeof draft.snapshot.start,
+                  ...(prevFiles !== undefined
+                    ? { files: prevFiles as unknown as NonNullable<SessionMessage.Assistant["snapshot"]>["files"] }
+                    : {}),
+                })
+              }
             }),
           )
         }
@@ -253,6 +287,13 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
           // The retried attempt can start a fresh assistant after the previous one already failed.
           yield* clearCurrentRetry
         }
+        const storedMetadata =
+          prevSnapMeta && event.metadata
+            ? (() => {
+                const { $acpPrevSnapshot: _, ...rest } = event.metadata
+                return Object.keys(rest).length > 0 ? rest : undefined
+              })()
+            : event.metadata
         yield* adapter.appendMessage(
           SessionMessage.Assistant.make({
             id: event.data.assistantMessageID,
@@ -260,7 +301,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
             agent: event.data.agent,
             model: event.data.model,
             credentialID: event.data.credentialID,
-            metadata: event.metadata,
+            metadata: storedMetadata,
             time: { created: DateTime.makeUnsafe(event.data.started) },
             content: [],
             snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
@@ -277,25 +318,47 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
       })
     case "session.step.ended":
       return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
+        if (draft.finish === "content-filter" || draft.error !== undefined) return
         draft.time.completed = created
         draft.finish = event.data.finish
         draft.rawFinish = event.data.rawFinish
         draft.native = castDraft(event.data.native)
-        draft.cost = event.data.cost
-        draft.tokens = event.data.tokens
+        // Intermediate ACP tool-batch segments close before the peer RPC reports usage; omit
+        // placeholder zero tokens so context occupancy stays anchored on the last real measurement.
+        if (event.data.finish !== "tool-calls" || event.data.native?.usageReported !== false) {
+          draft.cost = event.data.cost
+          draft.tokens = event.data.tokens
+        }
         projectTerminalSnapshot(draft, event)
       })
     case "session.step.failed":
       return Effect.gen(function* () {
         const assistant = yield* adapter.getAssistant(event.data.assistantMessageID)
-        // A late failure must not overwrite a step that already published its terminal.
-        if (!assistant || assistant.time.completed !== undefined) return
+        const lateAcpRefusal =
+          assistant?.native?.acpBackend !== undefined &&
+          event.data.finish === "content-filter" &&
+          event.data.rawFinish === "refusal" &&
+          event.data.native?.acpLateRefusal === true
+        // A late failure must not overwrite a step that already published its terminal, except when
+        // an ACP segment whose superseded RPC was still pending receives a late refusal.
+        if (
+          !assistant ||
+          (!lateAcpRefusal &&
+            assistant.time.completed !== undefined &&
+            (assistant.finish !== undefined || assistant.error !== undefined))
+        )
+          return
         yield* adapter.updateAssistant(
           produce(assistant, (draft) => {
             draft.time.completed = created
             draft.finish = event.data.finish ?? "error"
             draft.rawFinish = event.data.rawFinish
-            draft.native = castDraft(event.data.native)
+            if (lateAcpRefusal) {
+              const { acpLateRefusal: _, ...incoming } = event.data.native ?? {}
+              draft.native = castDraft({ ...(assistant.native ?? {}), ...incoming })
+            } else {
+              draft.native = castDraft(event.data.native)
+            }
             draft.error = castDraft(event.data.error)
             draft.retry = undefined
             if (event.data.cost !== undefined && event.data.tokens !== undefined) {

@@ -82,8 +82,21 @@ impl Catalog {
         })
     }
 
+    pub fn resolve(&self, choice: &Choice) -> Option<Choice> {
+        if self.info(&choice.provider_id, &choice.model_id).is_some() {
+            return Some(choice.clone());
+        }
+        let (info, variant) =
+            resolve_legacy_antigravity(&self.models, &self.providers, &choice.provider_id, &choice.model_id)?;
+        Some(Choice {
+            provider_id: info.provider_id.0.clone(),
+            model_id: info.id.clone(),
+            variant: Some(variant.to_owned()),
+        })
+    }
+
     pub fn available(&self, choice: &Choice) -> bool {
-        self.info(&choice.provider_id, &choice.model_id).is_some()
+        self.resolve(choice).is_some()
     }
 
     fn info(&self, provider: &str, model: &str) -> Option<&ModelInfo> {
@@ -124,6 +137,39 @@ impl Catalog {
 }
 
 /// The last config document that sets `model`.
+pub(crate) fn resolve_legacy_antigravity<'a>(
+    models: &'a [ModelInfo],
+    providers: &[ProviderInfo],
+    provider: &str,
+    model: &str,
+) -> Option<(&'a ModelInfo, &'a str)> {
+    if provider != "antigravity" {
+        return None;
+    }
+    if providers.iter().any(|item| item.id.0 == "antigravity" && !item.package.is_empty()) {
+        return None;
+    }
+    if models.iter().any(|info| info.provider_id.0 == "antigravity" && info.id == model) {
+        return None;
+    }
+    for info in models {
+        if info.provider_id.0 != "antigravity" || info.package.as_deref().is_some_and(|pkg| !pkg.is_empty()) {
+            continue;
+        }
+        if let Some(variant) = info.variants.iter().find(|variant| {
+            variant
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.extra.get("acpModelID"))
+                .and_then(|value| value.as_str())
+                == Some(model)
+        }) {
+            return Some((info, variant.id.as_str()));
+        }
+    }
+    None
+}
+
 pub(crate) fn configured(entries: &[ConfigEntry]) -> Option<Choice> {
     entries.iter().rev().find_map(|entry| match entry {
         ConfigEntry::Document(document) => match document.info.model.as_ref()? {

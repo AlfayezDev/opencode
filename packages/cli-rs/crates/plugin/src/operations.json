@@ -207,5 +207,8 @@
 "experimental.flag.get":{"method":"GET","path":"/api/experimental/flag","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "config.get":{"method":"GET","path":"/api/config","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "config.shells":{"method":"GET","path":"/api/config/shell","fields":[],"body":null,"reply":"json"},
-"experimental.config.update":{"method":"PATCH","path":"/api/experimental/config","fields":[["shell","payload",true,null],["agents","payload",true,null],["experimental","payload",true,null]],"body":"object","reply":"empty"}
+"experimental.config.update":{"method":"PATCH","path":"/api/experimental/config","fields":[["shell","payload",true,null],["agents","payload",true,null],["experimental","payload",true,null]],"body":"object","reply":"empty"},
+"experimental.acp.backends":{"method":"GET","path":"/api/experimental/acp/backends","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
+"experimental.acp.sessions":{"method":"GET","path":"/api/experimental/acp/backends/:backend/sessions","fields":[["backend","params",false,"string"],["location","query",true,"{ directory: string? }?"],["cursor","query",true,"string?"]],"body":null,"reply":"json"},
+"experimental.acp.open":{"method":"POST","path":"/api/experimental/acp/backends/:backend/sessions/open","fields":[["backend","params",false,"string"],["location","query",true,"{ directory: string? }?"],["sessionId","payload",false,null],["title","payload",true,null],["accountContext","payload",true,null]],"body":"object","reply":"json"}
 }

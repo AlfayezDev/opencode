@@ -14400,6 +14400,13 @@ impl ConfigEntryDocumentInfoWarming {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ConfigProviderAcp {
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<IndexMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigProviderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<ProviderSettingsTimeout>,
@@ -14640,6 +14647,8 @@ pub struct ConfigEntryDocumentInfoProvidersValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<ConfigProviderAcp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<ProviderCompatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ConfigProviderSettings>,
@@ -14866,6 +14875,16 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_flags: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_generate_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_external_sessions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_mid_turn_steer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_tool_batch_split: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_blob: Option<bool>,
@@ -15080,6 +15099,85 @@ pub struct ExperimentalConfigUpdateInput {
     pub agents: Option<IndexMap<String, ExperimentalConfigUpdateInputAgentsValue>>,
     pub experimental: Option<ExperimentalConfigUpdateInputExperimental>,
 }
+
+/// Input of `Client::experimental_acp_backends`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalAcpBackendsInput {
+    pub location: Option<LocationQueryInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AcpBackendInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: ProviderID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalAcpBackendsOutput {
+    pub location: LocationPublicRef,
+    pub data: Vec<AcpBackendInfo>,
+}
+
+/// Input of `Client::experimental_acp_sessions`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalAcpSessionsInput {
+    pub backend: String,
+    pub location: Option<LocationQueryInput>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AcpExternalSession {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AcpExternalSessionList {
+    #[serde(rename = "supportsList")]
+    pub supports_list: bool,
+    pub sessions: Vec<AcpExternalSession>,
+    #[serde(rename = "nextCursor", default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(rename = "accountContext", default, skip_serializing_if = "Option::is_none")]
+    pub account_context: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalAcpSessionsOutput {
+    pub location: LocationPublicRef,
+    pub data: AcpExternalSessionList,
+}
+
+/// Input of `Client::experimental_acp_open`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalAcpOpenInput {
+    pub backend: String,
+    pub location: Option<LocationQueryInput>,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub account_context: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AcpOpenExternalResponse {
+    pub session: SessionInfo,
+    pub created: bool,
+    #[serde(rename = "backendID")]
+    pub backend_id: String,
+    #[serde(rename = "externalSessionId")]
+    pub external_session_id: String,
+}
+
+/// Output of `Client::experimental_acp_open`.
+pub type ExperimentalAcpOpenOutput = AcpOpenExternalResponse;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct InvalidRequestError {

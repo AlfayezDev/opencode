@@ -12,6 +12,7 @@ import { CommandHandler } from "./handlers/command"
 import { SkillHandler } from "./handlers/skill"
 import { RpcHandler } from "./handlers/rpc"
 import { EventHandler } from "./handlers/event"
+import { AcpHandler } from "./handlers/acp"
 import { AgentHandler } from "./handlers/agent"
 import { PluginHandler } from "./handlers/plugin"
 import { ServerHandler } from "./handlers/server"
@@ -69,4 +70,5 @@ export const handlers = Layer.mergeAll(
   WorktreeHandler,
   VcsHandler,
   ConfigHandler,
+  AcpHandler,
 )

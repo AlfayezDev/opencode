@@ -16,6 +16,7 @@ import { Instance } from "./instance/service.js"
 import { Plugin } from "./plugin/service.js"
 import { PluginHooks } from "./plugin/hooks.js"
 import { Database } from "./database/database.js"
+import { withoutExternalMetadata } from "./session/acp/mapping.js"
 import { SessionProjector } from "./session/projector.js"
 import { SessionMessageTable } from "./session/sql.js"
 import { SessionBlob } from "./session/blob.js"
@@ -144,7 +145,10 @@ export interface Interface {
     },
     InvalidListCursorError
   >
-  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError | FolderNotFoundError>
+  readonly create: (
+    input: CreateInput,
+    options?: { readonly commit?: (sessionID: SessionSchema.ID) => Effect.Effect<void> },
+  ) => Effect.Effect<SessionSchema.Info, NotFoundError | FolderNotFoundError>
   readonly fork: (
     input: ForkInput,
   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
@@ -266,7 +270,7 @@ export interface Interface {
   ) => Effect.Effect<void, NotFoundError | ClosedError | SessionRunner.RunError>
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   readonly synthetic: (
-    input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
+    input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID; result?: boolean },
   ) => ReturnType<Session.Handle["synthetic"]>
   readonly revert: {
     readonly stage: (input: {
@@ -320,7 +324,7 @@ const layer = Layer.effect(
       Object.hasOwn(SessionEvent.Durable.cases, item.type)
 
     const result = Service.of({
-      create: Effect.fn("Session.create")(function* (input) {
+      create: Effect.fn("Session.create")(function* (input, options) {
         const sessionID = input.id ?? SessionSchema.ID.create()
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
@@ -346,12 +350,18 @@ const layer = Layer.effect(
               title: input.title,
               agent: input.agent,
               // Children inherit metadata and permissions the way they inherit
-              // location, so host policies that read them treat the family uniformly.
-              metadata: input.metadata ?? parent?.metadata,
+              // location, so host policies that read them treat the family uniformly,
+              // except session-owned `acpExternal` attachment markers which belong only to the bound parent.
+              metadata: input.parentID
+                ? withoutExternalMetadata(input.metadata ?? parent?.metadata)
+                : (input.metadata ?? parent?.metadata),
               permissions: input.permissions ?? parent?.permissions,
               model: input.model,
             },
-            { location },
+            {
+              location,
+              ...(options?.commit ? { commit: () => options.commit!(sessionID) } : {}),
+            },
           )
           .pipe(
             Effect.as({ type: "created" } as const),

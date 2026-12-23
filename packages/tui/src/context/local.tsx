@@ -63,13 +63,6 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return !!findModel(model)
     }
 
-    function getFirstValidModel(...modelFns: (() => ModelPreferenceModel | undefined)[]) {
-      for (const modelFn of modelFns) {
-        const model = modelFn()
-        if (model && isModelValid(model)) return model
-      }
-    }
-
     function createAgent() {
       const primaryAgents = createMemo(() =>
         (data.location.agent.list(location.ref) ?? []).filter((agent) => agent.mode !== "subagent"),
@@ -164,7 +157,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         variant: {},
       })
       const [selectionState, setSelectionState] = createStore<{
-        newSessionModelByLocationAgent: Record<string, ModelPreferenceModel | undefined>
+        newSessionModelByLocationAgent: Record<string, ModelSelection | undefined>
         selectionBySessionAgent: Record<string, Record<string, ModelSelection | undefined> | undefined>
       }>({
         newSessionModelByLocationAgent: {},
@@ -198,24 +191,44 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           : { providerID: configured.providerID, modelID: configured.model, variant: configured.variant }
       })
 
-      const fallbackModel = createMemo(() => {
+      function resolveLegacyAntigravity(selection: ModelSelection): ModelSelection | undefined {
+        if (selection.providerID !== "antigravity") return
+        if (providers()?.some((provider) => provider.id === "antigravity" && !!provider.package)) return
+        const list = models()
+        if (!list || list.some((item) => item.providerID === "antigravity" && item.id === selection.modelID)) return
+        for (const item of list) {
+          if (item.providerID !== "antigravity" || item.package) continue
+          const match = item.variants.find((variant) => variant.settings?.acpModelID === selection.modelID)
+          if (match) return { providerID: item.providerID, modelID: item.id, variant: match.id }
+        }
+      }
+
+      function resolveSelectable(selection: ModelSelection | undefined): ModelSelection | undefined {
+        if (!selection) return
+        if (isModelValid(selection)) {
+          const variant = normalizeModelVariant(selection.variant)
+          const validVariant =
+            variant && findModel(selection)?.variants.some((item) => item.id === variant) ? variant : undefined
+          return { providerID: selection.providerID, modelID: selection.modelID, variant: validVariant }
+        }
+        return resolveLegacyAntigravity(selection)
+      }
+
+      const fallbackModel = createMemo<ModelSelection | undefined>(() => {
         if (args.model) {
-          const { providerID, modelID } = parse(args.model)
-          if (isModelValid({ providerID, modelID })) {
-            return {
-              providerID,
-              modelID,
-            }
-          }
+          const parsed = resolveSelectable(parse(args.model))
+          if (parsed) return parsed
         }
 
-        const configured = configuredModel()
-        if (configured && isModelValid(configured)) return configured
+        const configuredRaw = configuredModel()
+        const configured = resolveSelectable(
+          configuredRaw ? { providerID: configuredRaw.providerID, modelID: configuredRaw.modelID } : undefined,
+        )
+        if (configured) return configured
 
         for (const item of preferences.recent) {
-          if (isModelValid(item)) {
-            return item
-          }
+          const resolved = resolveSelectable(item)
+          if (resolved) return resolved
         }
 
         const model = models()?.[0]
@@ -226,20 +239,28 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
       })
 
-      const newSessionModel = createMemo(() => {
+      const newSessionModel = createMemo<ModelSelection | undefined>(() => {
         const a = agent.current()
-        return getFirstValidModel(
-          () => a && selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)],
-          () => a?.model && { providerID: a.model.providerID, modelID: a.model.id },
-          fallbackModel,
-        )
+        const cliModel = args.model ? resolveSelectable(parse(args.model)) : undefined
+        for (const candidate of [
+          a ? selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)] : undefined,
+          cliModel,
+          a?.model ? { providerID: a.model.providerID, modelID: a.model.id } : undefined,
+          fallbackModel(),
+        ]) {
+          const resolved = resolveSelectable(candidate)
+          if (resolved) return resolved
+        }
       })
+
+      const finishNewSession = (model: ModelSelection): ModelSelection =>
+        model.variant !== undefined ? model : preferredSelection(model)
 
       const currentSelection = createMemo<ModelSelection | undefined>(() => {
         if (route.data.type === "session") return sessionSelection(route.data.sessionID)
         const model = newSessionModel()
         if (!model) return
-        return preferredSelection(model)
+        return finishNewSession(model)
       })
 
       const currentModel = createMemo(() => {
@@ -289,6 +310,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
         if (selected) {
           const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
+          if (!info) {
+            const legacy = resolveLegacyAntigravity(selected)
+            if (legacy) return legacy
+          }
           return {
             ...selected,
             variant:
@@ -296,7 +321,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           }
         }
         const model = newSessionModel()
-        return model && preferredSelection(model)
+        return model && finishNewSession(model)
       }
 
       function setSessionSelection(sessionID: string, agentID: string, selection: ModelSelection | undefined) {
@@ -322,15 +347,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       }
 
-      function selectModel(model: ModelPreferenceModel) {
+      function selectModel(model: ModelSelection) {
         if (route.data.type === "session") {
           const sessionID = route.data.sessionID
           const current = sessionSelection(sessionID)
           setSessionDraft(
             sessionID,
-            current?.providerID === model.providerID && current.modelID === model.modelID
-              ? current
-              : preferredSelection(model),
+            model.variant !== undefined
+              ? model
+              : current?.providerID === model.providerID && current.modelID === model.modelID
+                ? current
+                : preferredSelection(model),
           )
           return true
         }
@@ -471,11 +498,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         set(model: { providerID: string; modelID: string }, options?: { recent?: boolean }) {
           batch(() => {
-            if (!isModelValid(model)) return
-            if (!selectModel(model)) return
+            const resolved = resolveSelectable(model)
+            if (!resolved) return
+            if (!selectModel(resolved)) return
             if (options?.recent) {
-              setPreferences("recent", recentModels(model, preferences.recent))
-              void repository.addRecent(model).catch(() => undefined)
+              const canonical = { providerID: resolved.providerID, modelID: resolved.modelID }
+              setPreferences("recent", recentModels(canonical, preferences.recent))
+              void repository.addRecent(canonical).catch(() => undefined)
             }
           })
         },
@@ -504,8 +533,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           set(value: string | undefined) {
             const m = currentSelection()
             if (!m) return
+            const next = normalizeModelVariant(value)
             if (route.data.type === "session") {
-              setSessionDraft(route.data.sessionID, { ...m, variant: normalizeModelVariant(value) })
+              setSessionDraft(route.data.sessionID, { ...m, variant: next })
+            } else {
+              const current = agent.current()
+              if (current) {
+                setSelectionState("newSessionModelByLocationAgent", locationAgentKey(current.id), {
+                  providerID: m.providerID,
+                  modelID: m.modelID,
+                  variant: next,
+                })
+              }
             }
             setPreferences("variant", modelPreferenceKey(m), value ?? "default")
             void repository.saveVariant(m, value).catch(() => undefined)

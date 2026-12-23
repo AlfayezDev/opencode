@@ -13,6 +13,7 @@ const DELAY: Duration = Duration::from_millis(500);
 pub struct LocationState {
     pub(crate) reference: RefCell<Option<Location>>,
     error: RefCell<Option<Location>>,
+    config_error: RefCell<Option<Location>>,
     generation: Cell<u64>,
     home: RefCell<Option<Location>>,
     target: RefCell<Option<Location>>,
@@ -41,6 +42,13 @@ pub(crate) fn pending(tui: &Tui) -> bool {
 
 pub fn error(tui: &Tui) -> Option<Location> {
     tui.location.error.borrow().clone()
+}
+
+pub fn config_error(tui: &Tui) -> Option<Location> {
+    let failed = tui.location.config_error.borrow().clone()?;
+    let target = tui.data.read(|state| (*state.default_location() != failed).then(|| failed.clone()));
+    let missing = tui.data.read(|state| state.location(target.as_ref()).is_none_or(|data| data.config.is_none()));
+    missing.then_some(failed)
 }
 
 pub fn navigate_home(tui: &Tui, location: Option<Location>) {
@@ -118,7 +126,11 @@ fn sync(tui: &Tui, location: Option<Location>) {
     tui.location.generation.set(attempt);
     let target = tui.data.read(|state| (*state.default_location() != location).then(|| location.clone()));
     tui.location.error.borrow_mut().take();
+    tui.location.config_error.borrow_mut().take();
     let remote = tui.data.remote();
+    let config_remote = tui.data.remote();
+    let config_target = target.clone();
+    let config_location = location.clone();
     // The first try's read begins now; a retry's, on this thread once its delay ends.
     let mut first = Some(tui.data.location_sync_info(target.as_ref()));
     tui.app.spawn(
@@ -135,14 +147,7 @@ fn sync(tui: &Tui, location: Option<Location>) {
                     };
                     info.await?;
                     let target = target.clone();
-                    let (sync, config) = remote
-                        .call(move |data| {
-                            let config = data.catalog_sync(Catalog::Config, target.as_ref());
-                            (data.location_sync(target.as_ref()), config)
-                        })
-                        .await?;
-                    let (sync, config) = futures_util::future::join(sync, config).await;
-                    sync.and(config)
+                    remote.call(move |data| data.location_sync(target.as_ref())).await?.await
                 };
                 match read.await {
                     Ok(()) => return Ok(()),
@@ -161,6 +166,37 @@ fn sync(tui: &Tui, location: Option<Location>) {
                 return;
             }
             *tui.location.error.borrow_mut() = Some(location);
+            tui.resync();
+        }),
+    );
+    tui.app.spawn(
+        async move {
+            let mut tries = 0;
+            loop {
+                let target = config_target.clone();
+                let read = config_remote.call(move |data| data.catalog_sync(Catalog::Config, target.as_ref())).await;
+                match match read {
+                    Ok(task) => task.await,
+                    Err(error) => Err(error),
+                } {
+                    Ok(()) => return Ok(()),
+                    Err(error) if tries + 1 < ATTEMPTS && !not_found(&error) => {
+                        tokio::time::sleep(DELAY * 2u32.pow(tries)).await;
+                        tries += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        },
+        bind!(tui, |tui, _, result: Result<(), Error>| {
+            if result.is_ok() {
+                return;
+            }
+            let current = tui.location.reference.borrow().clone();
+            if tui.location.generation.get() != attempt || current.as_ref() != Some(&config_location) {
+                return;
+            }
+            *tui.location.config_error.borrow_mut() = Some(config_location);
             tui.resync();
         }),
     );

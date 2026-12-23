@@ -1078,8 +1078,18 @@ impl Renderer {
                     Text { kind, id: id(&format!("{kind}-{ordinal}")), message_id, ordinal, text: body, metadata };
                 self.text(part, created, &timestamp);
             }
-            if seen != Some(true) && truthy(&message["finish"]) && truthy(&message["tokens"]) {
-                let rest = json_object! { "reason"?: message.get("finish"), "snapshot"?: message["snapshot"].get("end"), "cost": or(&message["cost"], &Value::from(0)), "tokens"?: message.get("tokens") };
+            if seen != Some(true)
+                && truthy(&message["finish"])
+                && (truthy(&message["tokens"])
+                    || (message["finish"] == "tool-calls"
+                        && !truthy(&message["error"])
+                        && !message["time"]["completed"].is_null()))
+            {
+                let tokens = or(
+                    &message["tokens"],
+                    &json!({ "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }),
+                );
+                let rest = json_object! { "reason"?: message.get("finish"), "snapshot"?: message["snapshot"].get("end"), "cost": or(&message["cost"], &Value::from(0)), "tokens": tokens };
                 self.step("step-finish", &timestamp, id("step-finish"), message_id, rest);
             }
         }

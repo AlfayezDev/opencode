@@ -3,16 +3,18 @@ export * as OpenCodeTools from "./opencode.js"
 import { SystemPart, ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Model } from "@opencode/schema/model"
+import { Model } from "../../model.js"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { FSUtil } from "@opencode/util/fs-util"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
+import { AcpBackend } from "../../session/acp/backend.js"
+import { AcpToolBridge } from "../../session/acp/bridge.js"
 import { Worktree } from "../../worktree.js"
 
 export const RenameInput = Schema.Struct({
@@ -102,9 +104,17 @@ export const Plugin = {
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
     const environment = yield* Environment.Service
+    const acp = yield* Effect.serviceOption(AcpBackend.Service)
+    const models = yield* Effect.serviceOption(Model.Service)
     const hook = (event: SessionHooks["context"]) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         if (!environment.local) return
+        if (AcpToolBridge.isExcludedTool("opencode_session_move") && Option.isSome(acp)) {
+          const info = Option.isSome(models)
+            ? yield* models.value.get(event.model.providerID, event.model.id)
+            : undefined
+          if (yield* acp.value.owns(event.model.providerID, info?.package)) return
+        }
         const text =
           "execute" in event.tools
             ? "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory."

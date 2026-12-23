@@ -394,7 +394,8 @@ export const make = Effect.fn("Session.make")(function* () {
     const switchModel = operations.switchModel.bind(undefined, sessionID)
     const inbox = operations.inbox.bind(undefined, sessionID)
     const prompt = operations.prompt.bind(undefined, sessionID)
-    const synthetic = operations.synthetic.bind(undefined, sessionID)
+    const synthetic = (input: Omit<Parameters<typeof operations.synthetic>[1], "result">) =>
+      operations.synthetic(sessionID, input)
     const shell = operations.shell.bind(undefined, sessionID)
     const skill = operations.skill.bind(undefined, sessionID)
     const compact = operations.compact.bind(undefined, sessionID)

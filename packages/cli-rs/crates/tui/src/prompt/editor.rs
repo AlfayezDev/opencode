@@ -318,6 +318,7 @@ pub struct Inner {
     previews: super::attach::Previews,
     /// Pending submission while the catalogs load; editing the text cancels it.
     pub(crate) startup: RefCell<Option<(String, SessionInboxDelivery)>>,
+    config_error_shown: Cell<bool>,
     pub(crate) staging: super::r#move::Move,
     /// `props.disabled`: a home form holds the keys, so a click does not focus the prompt. In a session, a request or a
     /// read-only child replaces the prompt, which TS unmounts.
@@ -375,6 +376,9 @@ impl Prompt {
         crate::plugins::host::changed(tui, changes, |changed| {
             self.inner.footer_slots.borrow().1.iter().for_each(|slot| slot.sync(tui, changed));
         });
+        if self.inner.startup.borrow().is_some() {
+            self.inner.submit_startup(tui);
+        }
         let Some(session) = &self.inner.session else { return };
         if changes.has(session, Touched::INFO) {
             self.inner.follow_directory(tui);
@@ -559,6 +563,7 @@ pub fn mount(tui: &Tui, session: Option<&SessionID>) -> Prompt {
         paste: super::paste::Queue::default(),
         previews,
         startup: RefCell::new(None),
+        config_error_shown: Cell::new(false),
         staging,
         disabled: Cell::new(false),
         this: this.clone(),
@@ -841,6 +846,22 @@ impl Inner {
 
     /// Submits `--prompt` once everything a submit needs has loaded, if it is still the prompt's text.
     fn submit_startup(&self, tui: &Tui) {
+        if self.startup.borrow().is_some()
+            && tui.local.ready()
+            && tui.local.current().is_none()
+            && crate::features::location::config_error(tui).is_some()
+        {
+            if !self.config_error_shown.replace(true) {
+                tui.toasts.show(
+                    ToastOptions::new(
+                        Variant::Error,
+                        "Failed to load project configuration; select a model manually or retry.",
+                    )
+                    .duration(Duration::from_millis(5000)),
+                );
+            }
+            return;
+        }
         let ready = self.startup.borrow().is_some()
             && self.catalog.borrow().is_some()
             && (self.session.is_none() || self.session_info(tui).is_some())

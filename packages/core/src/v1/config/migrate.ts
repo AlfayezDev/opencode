@@ -10,7 +10,7 @@ import { ConfigPermissionV1 } from "./permission.js"
 import { ConfigProviderV1 } from "./provider.js"
 import { ConfigProviderOptionsV1 } from "./provider-options.js"
 import { Provider } from "../../provider.js"
-import { Model } from "../../model.js"
+import { compatibility } from "../../model-compatibility.js"
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeAgent = Schema.decodeUnknownSync(Schema.fromJsonString(ConfigAgent.Info), decodeOptions)
@@ -222,7 +222,7 @@ function migrateModel(info: typeof ConfigProviderV1.Model.Type, npm: string | un
       : { settings: ConfigProviderOptionsV1.model(input), body: undefined }
   const migrated = options && split(options)
   const settings = migrated?.settings
-  const compatibility = Model.compatibility(info.interleaved)
+  const compat = compatibility(info.interleaved)
   const costs = info.cost && [
     {
       input: info.cost.input,
@@ -248,9 +248,7 @@ function migrateModel(info: typeof ConfigProviderV1.Model.Type, npm: string | un
     modelID: info.id,
     family: info.family,
     name: info.name,
-    compatibility: disableThinkingBlockBinding
-      ? { ...compatibility, supportsThinkingBlockBinding: false }
-      : compatibility,
+    compatibility: disableThinkingBlockBinding ? { ...compat, supportsThinkingBlockBinding: false } : compat,
     package: info.provider?.npm ? packageSpecifier(info.provider.npm) : undefined,
     settings: info.provider?.api ? { ...settings, baseURL: info.provider.api } : settings,
     capabilities,

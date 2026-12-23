@@ -29,9 +29,17 @@ import { Instructions } from "@opencode/core/instructions/index"
 import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
 import { Location } from "@opencode/core/location"
 import { McpInstructions } from "@opencode/core/mcp/instructions"
-import { ID } from "@opencode/core/model"
+import { ID, Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
+import { Flag } from "@opencode/core/flag"
+import { Integration } from "@opencode/core/integration"
+import { AISDK } from "@opencode/core/aisdk"
+import { Npm } from "@opencode/util/npm"
+import { noIdentities } from "./fixture/identity"
+import { location } from "./fixture/location"
 import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionEvent } from "@opencode/core/session/event"
@@ -561,4 +569,188 @@ it.effect(
       expect(yield* usageState(db, sessionID)).toEqual(usageBefore)
     }),
   { timeout: 15_000 },
+)
+
+const plainIt = testEffect(Layer.empty)
+
+plainIt.effect(
+  "SessionGenerate uses native fallback when default is ACP, fails cleanly when ACP-only, and rejects a pinned ACP model",
+  () =>
+    Effect.gen(function* () {
+      instruction = "Initial context"
+      const agyID = Provider.ID.antigravity
+      const nativeID = Provider.ID.make("native-gen")
+      const agyInfo = Model.Info.make({
+        ...Model.Info.default(agyID, ID.make("agy-1")),
+        package: "",
+      })
+      const nativeInfo = Model.Info.make({
+        ...Model.Info.default(nativeID, ID.make("native-1")),
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
+      })
+
+      const runWithCatalog = (entries: Model.Info[], pinned?: Model.Ref) =>
+        Effect.gen(function* () {
+          const providers = new Map<Provider.ID, Provider.Info>([
+            [agyID, Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" })],
+            [
+              nativeID,
+              Provider.Info.make({
+                ...Provider.Info.empty(nativeID),
+                activation: "enabled",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
+              }),
+            ],
+          ])
+          const dir = AbsolutePath.make("/session-generate-acp")
+          const base = AppNodeBuilder.build(
+            LayerNode.group([
+              FSUtil.node,
+              Database.node,
+              Bus.node,
+              Project.node,
+              SessionProjector.node,
+              SessionStore.node,
+              SessionContext.node,
+              Plugin.node,
+              aiClient,
+            ]),
+            [
+              Bus.node.replace(Bus.configured({ persist: true })),
+              aiClient.replace(client),
+              Location.node.replace(Layer.succeed(Location.Service, location({ directory: dir }))),
+              Flag.node.replace(Flag.testLayer([], { overrides: "antigravity" })),
+              Provider.node.replace(
+                Layer.mock(Provider.Service, {
+                  get: (id) => Effect.succeed(providers.get(id)),
+                  available: () => Effect.succeed(Array.from(providers.values())),
+                }),
+              ),
+              Model.node.replace(
+                Layer.mock(Model.Service, {
+                  default: () => Effect.succeed(agyInfo),
+                  available: () => Effect.succeed(entries),
+                  get: (providerID, id) =>
+                    Effect.succeed(entries.find((entry) => entry.providerID === providerID && entry.id === id)),
+                }),
+              ),
+              AcpBackend.node.replace(AcpBackend.layer()),
+              Integration.node.replace(
+                Layer.mock(Integration.Service, {
+                  revision: () => 0,
+                  connection: {
+                    active: () => Effect.undefined,
+                    resolve: () => Effect.die("unused"),
+                    key: () => Effect.die("unused"),
+                    external: () => Effect.die("unused"),
+                    activate: () => Effect.die("unused"),
+                    remove: () => Effect.die("unused"),
+                    status: () => Effect.die("unused"),
+                  },
+                  oauth: {
+                    connect: () => Effect.die("unused"),
+                    status: () => Effect.die("unused"),
+                    complete: () => Effect.die("unused"),
+                    cancel: () => Effect.die("unused"),
+                  },
+                  command: {
+                    connect: () => Effect.die("unused"),
+                    status: () => Effect.die("unused"),
+                    cancel: () => Effect.die("unused"),
+                  },
+                }),
+              ),
+              AISDK.node.replace(
+                Layer.mock(AISDK.Service, {
+                  hook: { sdk: () => Effect.die("unused"), language: () => Effect.die("unused") },
+                  model: () => Effect.die("unused"),
+                }),
+              ),
+              Npm.node.replace(Layer.mock(Npm.Service, {})),
+              InstructionBuiltIns.node.replace(builtins),
+              InstructionDiscovery.node.replace(discovery),
+              SkillInstructions.node.replace(skills),
+              ReferenceInstructions.node.replace(references),
+              McpInstructions.node.replace(mcp),
+              Tool.node.replace(tools),
+              Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
+              PluginHooks.node.replace(
+                Layer.mock(PluginHooks.Service, {
+                  has: () => Effect.succeed(false),
+                  trigger: ((_scope: string, _event: string, payload: unknown) => Effect.succeed(payload)) as never,
+                }),
+              ),
+              Agent.node.replace(
+                Layer.mock(Agent.Service, {
+                  select: () =>
+                    Effect.succeed({
+                      id: Agent.ID.make("build"),
+                      info: Agent.Info.make({
+                        id: Agent.ID.make("build"),
+                        name: Agent.Name.make("build"),
+                        mode: "primary",
+                        hidden: false,
+                        request: { headers: {}, body: {} },
+                        permissions: [],
+                      }),
+                    }),
+                }),
+              ),
+            ],
+          ).pipe(Layer.provide(noIdentities))
+          return yield* Effect.gen(function* () {
+            const { db } = yield* Database.Service
+            const projects = yield* Project.Service
+            const store = yield* SessionStore.Service
+            const context = yield* SessionContext.Service
+            const plugin = yield* Plugin.Service
+            const project = yield* projects.resolve(dir)
+            yield* db
+              .insert(SessionTable)
+              .values({
+                id: sessionID,
+                project_id: project.id,
+                slug: "unpinned-acp-generate",
+                directory: dir,
+                title: "Unpinned ACP Generate",
+                version: "test",
+                agent: Agent.ID.make("build"),
+                model: pinned,
+              })
+              .run()
+              .pipe(Effect.orDie)
+            const session = (yield* store.get(sessionID))!
+            expect(session.model?.id).toBe(pinned?.id)
+            const instanceService = Layer.mock(Instance.Service, {
+              provide:
+                () =>
+                <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                  effect.pipe(
+                    Effect.provideService(SessionContext.Service, context),
+                    Effect.provideService(Plugin.Service, plugin),
+                  ) as Effect.Effect<A, E, never>,
+            })
+            return yield* SessionGenerate.generate({
+              session,
+              prompt: "Summarize",
+            }).pipe(Effect.provide(instanceService))
+          }).pipe(Effect.provide(base))
+        })
+
+      // 1. Default is ACP, native model is also available -> succeeds with native model.
+      expect((yield* runWithCatalog([agyInfo, nativeInfo])).text).toBe("Transient answer")
+
+      // 2. Only ACP is available -> graceful ModelNotSelectedError (does not try to load ACP).
+      const acpOnlyError = yield* runWithCatalog([agyInfo]).pipe(Effect.flip)
+      expect(acpOnlyError).toBeInstanceOf(SessionRunnerModel.ModelNotSelectedError)
+
+      // 3. The Session is pinned to an ACP model -> preserves ModelConfigurationError rejection boundary.
+      const explicitAcpError = yield* runWithCatalog(
+        [agyInfo, nativeInfo],
+        Model.Ref.make({ providerID: agyID, id: agyInfo.id }),
+      ).pipe(Effect.flip)
+      expect(explicitAcpError).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+    }),
 )

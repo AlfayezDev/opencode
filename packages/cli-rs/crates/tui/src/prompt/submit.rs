@@ -101,16 +101,21 @@ fn run(tui: &Tui, prompt: &Rc<Inner>, delivery: SessionInboxDelivery) -> bool {
                 .and_then(|value| value.identity.as_deref())
                 .is_some_and(|identity| !identity.is_empty())
     });
-    if uses_model && !identity && !catalog.available(&model) {
-        tui.toasts.show(
-            ToastOptions::new(
-                Variant::Warning,
-                format!("{}/{} is not available in this session's location", model.provider_id, model.model_id),
-            )
-            .title("Model unavailable"),
-        );
-        return false;
-    }
+    let model = if uses_model && !identity {
+        let Some(resolved) = catalog.resolve(&model) else {
+            tui.toasts.show(
+                ToastOptions::new(
+                    Variant::Warning,
+                    format!("{}/{} is not available in this session's location", model.provider_id, model.model_id),
+                )
+                .title("Model unavailable"),
+            );
+            return false;
+        };
+        resolved
+    } else {
+        model
+    };
     let head = slash_head(&text);
     let command =
         head.as_ref().filter(|(name, _)| catalog.commands.iter().any(|command| command.name == *name)).cloned();

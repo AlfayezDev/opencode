@@ -75,6 +75,7 @@ test("exposes every standard HTTP API group", () => {
     "usage",
     "flag",
     "config",
+    "acp",
   ])
   expect(Object.keys(client.experimental.job)).toEqual(["list", "cancel"])
   expect(Object.keys(client.experimental.location)).toEqual(["scratch"])

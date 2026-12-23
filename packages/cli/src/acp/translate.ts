@@ -48,6 +48,8 @@ type Child = ACPChild.Session & { readonly turnID?: string }
 
 export type TurnState = {
   readonly started: boolean
+  readonly admitted?: boolean
+  readonly preparing?: boolean
   readonly tools: ReadonlyMap<string, Tool>
   readonly retries: ReadonlyMap<string, RetryStatus>
   readonly compactions: ACPCompaction.Tracked
@@ -56,6 +58,7 @@ export type TurnState = {
   /** Background shells that will wake their session, with the inbox ID of their notice once it is queued. */
   readonly shells: ReadonlyMap<string, string | undefined>
   readonly asks: ReadonlySet<string>
+  readonly currentStepID?: SessionMessage.ID
   readonly finish?: SessionMessage.Assistant["finish"]
   readonly usage?: { readonly turn: TokenUsage.Info; readonly last: TokenUsage.Info }
   readonly stepError?: SessionError.Error
@@ -129,7 +132,11 @@ export function fold(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): 
     return { state: { ...state, asks }, outputs: [{ _tag: "AskSettled", id: settledID }] }
   }
   if (!sessionID || (sessionID !== ctx.sessionID && !child)) return { state, outputs: [] }
-  if (event.type === "session.inbox.enqueued") return { state: shellNoticed(state, event), outputs: [] }
+  if (event.type === "session.inbox.enqueued") {
+    const noticed = shellNoticed(state, event)
+    const admitted = sessionID === ctx.sessionID && ctx.start?.type === "input" && event.data.inboxID === ctx.start.id
+    return { state: admitted ? { ...noticed, admitted: true } : noticed, outputs: [] }
+  }
   if (event.type === "session.inbox.delivered" || event.type === "session.inbox.cancelled") {
     const settled = noticeSettled(state, event.data.inboxID)
     const started =
@@ -138,7 +145,25 @@ export function fold(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): 
       (!ctx.start || event.data.inboxID === ctx.start.id)
     return { state: started ? { ...settled, started: true } : settled, outputs: [] }
   }
-  if (!child && !state.started) return { state, outputs: [] }
+  if (!child && !state.started) {
+    if (!state.admitted) return { state, outputs: [] }
+    if (event.type === "session.execution.started") return { state: { ...state, preparing: true }, outputs: [] }
+    if (event.type === "session.execution.succeeded") return { state: { ...state, preparing: false }, outputs: [] }
+    // Automatic compaction can run before delivering this prompt, including in
+    // an execution that was already active when our prompt was enqueued.
+    if (event.type === "session.compaction.started" && event.data.reason === "auto")
+      return rootEvent({ ...state, preparing: true }, event, ctx)
+    if (
+      state.preparing &&
+      (event.type === "session.execution.failed" ||
+        event.type === "session.execution.interrupted" ||
+        event.type === "session.compaction.delta" ||
+        ((event.type === "session.compaction.ended" || event.type === "session.compaction.failed") &&
+          event.data.reason === "auto"))
+    )
+      return rootEvent(state, event, ctx)
+    return { state, outputs: [] }
+  }
   return child ? childEvent(state, event, ctx, child) : rootEvent(state, event, ctx)
 }
 
@@ -241,12 +266,37 @@ function childCreated(state: TurnState, event: CreatedEvent, ctx: TurnContext): 
 function rootEvent(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): Folded {
   switch (event.type) {
     case "session.step.started":
-      return sessionEvent({ ...state, stepError: undefined }, event, ctx, undefined)
-    case "session.step.ended":
-      return { state: { ...recordStep(state, event.data.tokens), finish: event.data.finish }, outputs: [] }
+      return sessionEvent(
+        {
+          ...state,
+          currentStepID: event.data.assistantMessageID,
+          stepError: undefined,
+          finish: undefined,
+        },
+        event,
+        ctx,
+        undefined,
+      )
+    case "session.step.ended": {
+      const recorded = recordStep(state, event.data.tokens)
+      if (state.currentStepID && event.data.assistantMessageID !== state.currentStepID) {
+        return { state: recorded, outputs: [] }
+      }
+      return { state: { ...recorded, finish: event.data.finish, stepError: undefined }, outputs: [] }
+    }
     case "session.step.failed": {
       const recorded = event.data.tokens ? recordStep(state, event.data.tokens) : state
-      return { state: { ...recorded, stepError: event.data.error }, outputs: [] }
+      if (state.currentStepID && event.data.assistantMessageID !== state.currentStepID) {
+        return { state: recorded, outputs: [] }
+      }
+      return {
+        state: {
+          ...recorded,
+          stepError: event.data.error,
+          ...(event.data.finish !== undefined ? { finish: event.data.finish } : {}),
+        },
+        outputs: [],
+      }
     }
     case "session.execution.succeeded":
       return { state: { ...state, started: Boolean(ctx.start) }, outputs: [], terminal: "succeeded" }

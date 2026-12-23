@@ -159,6 +159,8 @@ export function make(input: {
               ...provider,
               // The connection supplies credentials; `env` would read local variables as this provider's key.
               env: undefined,
+              // Local ACP commands would execute an arbitrary binary on this machine.
+              acp: undefined,
               settings: withoutCredentials(provider.settings),
               models:
                 provider.models &&

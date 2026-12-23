@@ -1,11 +1,6 @@
 import { AmazonBedrockPlugin } from "./provider/amazon-bedrock.js"
-import {
-  CerebrasPlugin,
-  KiloPlugin,
-  LLMGatewayPlugin,
-  NvidiaPlugin,
-  ZenmuxPlugin,
-} from "./provider/attribution.js"
+import { AntigravityPlugin } from "./provider/antigravity/index.js"
+import { CerebrasPlugin, KiloPlugin, LLMGatewayPlugin, NvidiaPlugin, ZenmuxPlugin } from "./provider/attribution.js"
 import { AzurePlugin } from "./provider/azure.js"
 import { BifrostPlugin } from "./provider/bifrost.js"
 import { ChatGPTPlugin } from "./provider/chatgpt.js"
@@ -41,6 +36,7 @@ import type { PluginInternal } from "./internal.js"
 
 export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
   AmazonBedrockPlugin,
+  AntigravityPlugin,
   AzurePlugin,
   BifrostPlugin,
   CerebrasPlugin,

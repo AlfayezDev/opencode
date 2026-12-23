@@ -54,6 +54,8 @@ export interface Context {
    * running, so a tool must finish its work within the call.
    */
   readonly automation?: { readonly id: Automation.ID }
+  /** Set for ACP bridge calls, which have no transcript tool part a later server could take over. */
+  readonly bridged?: boolean
   /** Calls other tools from inside this one. */
   readonly tool: Calls
 }

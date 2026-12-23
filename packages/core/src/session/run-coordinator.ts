@@ -108,6 +108,8 @@ export const make = <Key, E, Reason = never>(options: {
    * returns whether it did. Settlement asks after a failed execution before starting a successor.
    */
   readonly silenceIdle?: (key: Key) => Effect.Effect<boolean>
+  /** Runs once an execution leaves `active` with no successor, before its waiters resolve. */
+  readonly idle?: (key: Key) => Effect.Effect<void>
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
@@ -256,18 +258,18 @@ export const make = <Key, E, Reason = never>(options: {
                 if (!teardown && execution.recheck) return "retry" as const
                 if (next) start(key, false)
                 else executions.delete(key)
+                if (!next && options.idle) return "idle" as const
                 Deferred.doneUnsafe(execution.done, exit)
                 return "done" as const
               }),
-              (result) =>
-                result === "retry"
-                  ? finish()
-                  : result === "closed"
-                    ? Effect.sync(() => {
-                        executions.delete(key)
-                        Deferred.doneUnsafe(execution.done, exit)
-                      })
-                    : Effect.void,
+              (result) => {
+                if (result === "retry") return finish()
+                if (result === "done") return Effect.void
+                const done = Effect.sync(() => void Deferred.doneUnsafe(execution.done, exit))
+                if (result === "closed")
+                  return Effect.sync(() => void executions.delete(key)).pipe(Effect.andThen(done))
+                return (options.idle?.(key) ?? Effect.void).pipe(Effect.ignoreCause, Effect.ensuring(done))
+              },
             ),
           ),
         )

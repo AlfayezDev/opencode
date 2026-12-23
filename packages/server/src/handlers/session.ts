@@ -442,6 +442,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         Effect.fnUntraced(function* (ctx) {
           const data = yield* session
             .synthetic({
+              result: true,
               id: ctx.payload.id,
               sessionID: ctx.params.sessionID,
               text: ctx.payload.text,

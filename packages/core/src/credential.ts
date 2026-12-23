@@ -1,7 +1,8 @@
 export * as Credential from "./credential.js"
 
 import { asc, desc, eq, type SQL } from "drizzle-orm"
-import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Schema } from "effect"
+import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Schema, Scope, Semaphore } from "effect"
+import path from "node:path"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
 import { Integration } from "@opencode/schema/integration"
@@ -93,16 +94,84 @@ export interface Interface {
   readonly update: (id: ID, updates: Partial<Pick<Info, "label" | "value">>) => Effect.Effect<void>
   /** Removes a stored credential. */
   readonly remove: (id: ID) => Effect.Effect<void>
+  /** Serializes an integration's persisted credential switches with work that depends on the selected account. */
+  readonly lockSwitch?: <A, E, R>(
+    integrationID: Integration.ID,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Credential") {}
 
-const layer = Layer.effect(
+const MEMORY_LOCK_TIMEOUT = Duration.minutes(5)
+const memorySwitchLocks = new WeakMap<object, Map<Integration.ID, Semaphore.Semaphore>>()
+
+export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const bus = yield* Bus.Service
     const flock = yield* EffectFlock.Service
+    const memoryLockOwner: object = db?.$client ?? database
+    const memoryLock = (integrationID: Integration.ID) => {
+      let byIntegration = memorySwitchLocks.get(memoryLockOwner)
+      if (!byIntegration) {
+        byIntegration = new Map()
+        memorySwitchLocks.set(memoryLockOwner, byIntegration)
+      }
+      const existing = byIntegration.get(integrationID)
+      if (existing) return existing
+      const created = Semaphore.makeUnsafe(1)
+      byIntegration.set(integrationID, created)
+      return created
+    }
+    const acquireMemoryLock = (integrationID: Integration.ID) => {
+      const semaphore = memoryLock(integrationID)
+      const key = `credential-switch:memory:${integrationID}`
+      return Effect.gen(function* () {
+        const immediate = yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const acquired = yield* semaphore.takeIfAvailable(1)
+            if (!acquired) return false
+            yield* Effect.addFinalizer(() => Effect.asVoid(semaphore.release(1)))
+            return true
+          }),
+        )
+        if (immediate) return
+        const lockScope = yield* Effect.scope
+        // Take the permit directly on lockScope via takeScoped so acquisition and finalizer registration
+        // are atomic even when timeout or interruption races with permit handover; closing lockScope
+        // in lockSwitch guarantees release on every exit path.
+        yield* semaphore.takeScoped(1).pipe(
+          Effect.provideService(Scope.Scope, lockScope),
+          Effect.timeoutOrElse({
+            duration: MEMORY_LOCK_TIMEOUT,
+            orElse: () => Effect.die(new EffectFlock.LockTimeoutError({ key })),
+          }),
+        )
+      })
+    }
+    const lockSwitch = <A, E, R>(integrationID: Integration.ID, effect: Effect.Effect<A, E, R>) => {
+      // In-memory databases are strictly instance-local and cannot be shared across processes;
+      // a database-keyed Semaphore preserves serialization, scope release order, and timeout semantics
+      // without filesystem I/O or cross-test lock contention.
+      if (!database.path) {
+        return Effect.scoped(
+          Effect.gen(function* () {
+            yield* acquireMemoryLock(integrationID)
+            return yield* effect
+          }),
+        ).pipe(Effect.orDie)
+      }
+      return flock
+        .withLock(
+          effect,
+          `credential-switch:${path.basename(database.path)}:${integrationID}`,
+          path.join(path.dirname(database.path), ".opencode-locks"),
+        )
+        .pipe(Effect.orDie)
+    }
     const scope = yield* Effect.scope
     const pending = new Map<ID, Fiber.Fiber<OAuth | undefined, unknown>>()
     // Rows written before v2.1 may carry the old key credential shape.
@@ -149,7 +218,10 @@ const layer = Layer.effect(
       <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.onError((cause) =>
-            Effect.logError(message, { ...fields, errors: ErrorSummary.from(Cause.squash(cause)) }),
+            Effect.logError(message, {
+              ...fields,
+              errors: ErrorSummary.from(Cause.squash(cause)),
+            }),
           ),
           Effect.orDie,
         )
@@ -179,7 +251,10 @@ const layer = Layer.effect(
             const current = yield* service.get(id)
             if (current?.value.type !== "oauth") return undefined
             if (!input.stale(current.value, yield* Clock.currentTimeMillis)) {
-              yield* Effect.logInfo("credential refresh skipped", { credentialID: id, reason: "already_refreshed" })
+              yield* Effect.logInfo("credential refresh skipped", {
+                credentialID: id,
+                reason: "already_refreshed",
+              })
               return current.value
             }
             const value = yield* input.refresh(current.value).pipe(Effect.timeout("30 seconds"))
@@ -212,162 +287,233 @@ const layer = Layer.effect(
         return row ? stored(row) : undefined
       }),
       create: Effect.fn("Credential.create")(function* (input) {
-        const credential = new Info({
-          id: input.id ?? ID.create(),
-          integrationID: input.integrationID,
-          label: input.label ?? "default",
-          value: input.value,
-        })
-        const activated = yield* db
-          .transaction((tx) =>
-            Effect.gen(function* () {
-              const current = yield* currentActive(tx, credential.integrationID)
-              const activate = input.activate !== false || !current
-              if (activate) yield* deactivateAll(tx, credential.integrationID)
-              // Legacy rows have no active flag and the newest one is selected, so pin it before inserting a newer row.
-              if (!activate && current && !current.active)
-                yield* tx.update(CredentialTable).set({ active: true }).where(eq(CredentialTable.id, current.id)).run()
-              yield* tx
-                .insert(CredentialTable)
-                .values({
-                  id: credential.id,
-                  integration_id: credential.integrationID,
-                  label: credential.label,
-                  value: credential.value,
-                  active: activate,
-                })
-                .run()
-              return activate
-            }),
-          )
-          .pipe(
-            logFailure("credential create failed", {
+        return yield* lockSwitch(
+          input.integrationID,
+          Effect.gen(function* () {
+            const credential = new Info({
+              id: input.id ?? ID.create(),
+              integrationID: input.integrationID,
+              label: input.label ?? "default",
+              value: input.value,
+            })
+            const activated = yield* db
+              .transaction((tx) =>
+                Effect.gen(function* () {
+                  const current = yield* currentActive(tx, credential.integrationID)
+                  const activate = input.activate !== false || !current
+                  if (activate) yield* deactivateAll(tx, credential.integrationID)
+                  // Legacy rows have no active flag and the newest one is selected, so pin it before inserting a newer row.
+                  if (!activate && current && !current.active)
+                    yield* tx
+                      .update(CredentialTable)
+                      .set({ active: true })
+                      .where(eq(CredentialTable.id, current.id))
+                      .run()
+                  yield* tx
+                    .insert(CredentialTable)
+                    .values({
+                      id: credential.id,
+                      integration_id: credential.integrationID,
+                      label: credential.label,
+                      value: credential.value,
+                      active: activate,
+                    })
+                    .run()
+                  return activate
+                }),
+              )
+              .pipe(
+                logFailure("credential create failed", {
+                  credentialID: credential.id,
+                  integrationID: credential.integrationID,
+                }),
+              )
+            yield* Effect.logInfo("credential created", {
               credentialID: credential.id,
               integrationID: credential.integrationID,
-            }),
-          )
-        yield* Effect.logInfo("credential created", {
-          credentialID: credential.id,
-          integrationID: credential.integrationID,
-          type: credential.value.type,
-          active: activated,
-        })
-        yield* bus.publish(
-          Event.Updated,
-          { integrationID: credential.integrationID, credentialID: credential.id },
-          { global: true },
+              type: credential.value.type,
+              active: activated,
+            })
+            yield* bus.publish(
+              Event.Updated,
+              {
+                integrationID: credential.integrationID,
+                credentialID: credential.id,
+              },
+              { global: true },
+            )
+            if (activated)
+              yield* bus.publish(
+                Event.Switched,
+                {
+                  integrationID: credential.integrationID,
+                  credentialID: credential.id,
+                },
+                { global: true },
+              )
+            return credential
+          }),
         )
-        if (activated)
-          yield* bus.publish(
-            Event.Switched,
-            { integrationID: credential.integrationID, credentialID: credential.id },
-            { global: true },
-          )
-        return credential
       }),
       activate: Effect.fn("Credential.activate")(function* (id) {
-        const integrationID = yield* db
-          .transaction((tx) =>
-            Effect.gen(function* () {
-              const credential = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
-              if (!credential?.integration_id) return
-              const active = yield* currentActive(tx, credential.integration_id)
-              if (active?.id === id) return
-              yield* switchActive(tx, credential.integration_id, id)
-              return credential.integration_id
-            }),
-          )
-          .pipe(logFailure("credential activate failed", { credentialID: id }))
-        if (integrationID) {
-          yield* Effect.logInfo("credential activated", { integrationID, credentialID: id })
-          yield* bus.publish(Event.Switched, { integrationID, credentialID: id }, { global: true })
-        }
+        const target = yield* db
+          .select({ integrationID: CredentialTable.integration_id })
+          .from(CredentialTable)
+          .where(eq(CredentialTable.id, id))
+          .get()
+          .pipe(Effect.orDie)
+        if (!target?.integrationID) return
+        yield* lockSwitch(
+          target.integrationID,
+          Effect.gen(function* () {
+            const integrationID = yield* db
+              .transaction((tx) =>
+                Effect.gen(function* () {
+                  const credential = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
+                  if (!credential?.integration_id) return
+                  const active = yield* currentActive(tx, credential.integration_id)
+                  if (active?.id === id) return
+                  yield* switchActive(tx, credential.integration_id, id)
+                  return credential.integration_id
+                }),
+              )
+              .pipe(logFailure("credential activate failed", { credentialID: id }))
+            if (integrationID) {
+              yield* Effect.logInfo("credential activated", {
+                integrationID,
+                credentialID: id,
+              })
+              yield* bus.publish(Event.Switched, { integrationID, credentialID: id }, { global: true })
+            }
+          }),
+        )
       }),
       update: Effect.fn("Credential.update")(function* (id, updates) {
         if (updates.label === undefined && updates.value === undefined) return
         const credential = yield* db
-          .select({ integrationID: CredentialTable.integration_id, label: CredentialTable.label })
+          .select({
+            integrationID: CredentialTable.integration_id,
+            label: CredentialTable.label,
+          })
           .from(CredentialTable)
           .where(eq(CredentialTable.id, id))
           .get()
           .pipe(logFailure("credential update lookup failed", { credentialID: id }))
         if (!credential?.integrationID) {
-          yield* Effect.logWarning("credential update skipped", { credentialID: id, reason: "credential_missing" })
+          yield* Effect.logWarning("credential update skipped", {
+            credentialID: id,
+            reason: "credential_missing",
+          })
           return
         }
         if (updates.label === credential.label && updates.value === undefined) return
-        const updated = yield* db
-          .update(CredentialTable)
-          .set({ label: updates.label, value: updates.value })
-          .where(eq(CredentialTable.id, id))
-          .returning({ id: CredentialTable.id })
-          .get()
-          .pipe(logFailure("credential update failed", { credentialID: id, integrationID: credential.integrationID }))
-        if (!updated) {
-          yield* Effect.logWarning("credential update skipped", { credentialID: id, reason: "credential_removed" })
-          return
-        }
-        yield* Effect.logInfo("credential updated", {
-          credentialID: id,
-          integrationID: credential.integrationID,
-          valueChanged: updates.value !== undefined,
-          labelChanged: updates.label !== undefined && updates.label !== credential.label,
-        })
-        if (updates.label !== undefined && updates.label !== credential.label)
-          yield* bus.publish(
-            Event.Updated,
-            { integrationID: credential.integrationID, credentialID: id },
-            { global: true },
-          )
+        const integrationID = credential.integrationID
+        yield* lockSwitch(
+          integrationID,
+          Effect.gen(function* () {
+            const updated = yield* db
+              .update(CredentialTable)
+              .set({ label: updates.label, value: updates.value })
+              .where(eq(CredentialTable.id, id))
+              .returning({ id: CredentialTable.id })
+              .get()
+              .pipe(
+                logFailure("credential update failed", {
+                  credentialID: id,
+                  integrationID,
+                }),
+              )
+            if (!updated) {
+              yield* Effect.logWarning("credential update skipped", {
+                credentialID: id,
+                reason: "credential_removed",
+              })
+              return
+            }
+            yield* Effect.logInfo("credential updated", {
+              credentialID: id,
+              integrationID,
+              valueChanged: updates.value !== undefined,
+              labelChanged: updates.label !== undefined && updates.label !== credential.label,
+            })
+            if (updates.label !== undefined && updates.label !== credential.label)
+              yield* bus.publish(Event.Updated, { integrationID, credentialID: id }, { global: true })
+          }),
+        )
       }),
       remove: Effect.fn("Credential.remove")(function* (id) {
-        const removed = yield* db
-          .transaction((tx) =>
-            Effect.gen(function* () {
-              const credential = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
-              if (!credential) return
-              const active = credential.integration_id ? yield* currentActive(tx, credential.integration_id) : undefined
-              yield* tx.delete(CredentialTable).where(eq(CredentialTable.id, id)).run()
-              if (!credential.integration_id || active?.id !== id)
-                return { switched: false as const, integrationID: credential.integration_id }
-              const replacement = yield* tx
-                .select({ id: CredentialTable.id })
-                .from(CredentialTable)
-                .where(eq(CredentialTable.integration_id, credential.integration_id))
-                .orderBy(desc(CredentialTable.time_created), desc(CredentialTable.id))
-                .get()
-              if (replacement) yield* switchActive(tx, credential.integration_id, replacement.id)
-              return {
-                switched: true as const,
-                integrationID: credential.integration_id,
-                credentialID: replacement?.id ?? null,
-              }
-            }),
-          )
-          .pipe(logFailure("credential remove failed", { credentialID: id }))
-        if (!removed) return
-        yield* Effect.logInfo("credential removed", {
-          credentialID: id,
-          integrationID: removed.integrationID,
-          active: removed.switched,
-          ...(removed.switched ? { replacementID: removed.credentialID } : {}),
-        })
-        if (removed.integrationID)
-          yield* bus.publish(
-            Event.Updated,
-            { integrationID: removed.integrationID, credentialID: id },
-            { global: true },
-          )
-        if (removed.switched)
-          yield* bus.publish(
-            Event.Switched,
-            { integrationID: removed.integrationID, credentialID: removed.credentialID },
-            { global: true },
-          )
+        const target = yield* db
+          .select({ integrationID: CredentialTable.integration_id })
+          .from(CredentialTable)
+          .where(eq(CredentialTable.id, id))
+          .get()
+          .pipe(Effect.orDie)
+        if (!target?.integrationID) return
+        yield* lockSwitch(
+          target.integrationID,
+          Effect.gen(function* () {
+            const removed = yield* db
+              .transaction((tx) =>
+                Effect.gen(function* () {
+                  const credential = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
+                  if (!credential) return
+                  const active = credential.integration_id
+                    ? yield* currentActive(tx, credential.integration_id)
+                    : undefined
+                  yield* tx.delete(CredentialTable).where(eq(CredentialTable.id, id)).run()
+                  if (!credential.integration_id || active?.id !== id)
+                    return {
+                      switched: false as const,
+                      integrationID: credential.integration_id,
+                    }
+                  const replacement = yield* tx
+                    .select({ id: CredentialTable.id })
+                    .from(CredentialTable)
+                    .where(eq(CredentialTable.integration_id, credential.integration_id))
+                    .orderBy(desc(CredentialTable.time_created), desc(CredentialTable.id))
+                    .get()
+                  if (replacement) yield* switchActive(tx, credential.integration_id, replacement.id)
+                  return {
+                    switched: true as const,
+                    integrationID: credential.integration_id,
+                    credentialID: replacement?.id ?? null,
+                  }
+                }),
+              )
+              .pipe(logFailure("credential remove failed", { credentialID: id }))
+            if (!removed) return
+            yield* Effect.logInfo("credential removed", {
+              credentialID: id,
+              integrationID: removed.integrationID,
+              active: removed.switched,
+              ...(removed.switched ? { replacementID: removed.credentialID } : {}),
+            })
+            if (removed.integrationID)
+              yield* bus.publish(
+                Event.Updated,
+                { integrationID: removed.integrationID, credentialID: id },
+                { global: true },
+              )
+            if (removed.switched)
+              yield* bus.publish(
+                Event.Switched,
+                {
+                  integrationID: removed.integrationID,
+                  credentialID: removed.credentialID,
+                },
+                { global: true },
+              )
+          }),
+        )
       }),
+      lockSwitch,
     })
     return service
   }),
 )
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, Bus.node, EffectFlock.node] })
+export const node = makeGlobalNode({
+  service: Service,
+  layer,
+  deps: [Database.node, Bus.node, EffectFlock.node],
+})

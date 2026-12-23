@@ -13,6 +13,7 @@ import { Database } from "./database/database.js"
 import { SessionTable } from "./session/sql.js"
 import { freeze } from "immer"
 import { AISDKNative } from "./aisdk-native.js"
+import { AcpBackend } from "./session/acp/backend.js"
 
 export const ID = Model.ID
 export type ID = typeof ID.Type
@@ -146,6 +147,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const providers = yield* Provider.Service
+    const backends = yield* AcpBackend.Service
     const bus = yield* Bus.Service
     const location = yield* Location.Service
     const { db } = yield* Database.Service
@@ -249,6 +251,9 @@ const layer = Layer.effect(
         }
         const data = state.get()
         if (cached?.data === data) return cached
+        const acp = new Set<Provider.ID>()
+        for (const id of data.models.keys())
+          if (!current.records.get(id)?.provider.package && (yield* backends.owns(id))) acp.add(id)
         // A failed model transform can remove its plugin's provider/integration registrations.
         // Re-materialize from the surviving inputs, not from the failed candidate's seed.
         if (current !== (yield* providers.snapshot())) continue
@@ -260,7 +265,7 @@ const layer = Layer.effect(
               byType ??= new Map()
               const hit = byType.get(type)
               if (hit) return hit
-              const resolved = resolveTypeDefault(providerID, provider, models.values(), type)
+              const resolved = resolveTypeDefault(providerID, provider, models.values(), type, acp.has(providerID))
               byType.set(type, resolved)
               return resolved
             }
@@ -426,7 +431,7 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Provider.node, Bus.node, Location.node, Database.node],
+  deps: [Provider.node, AcpBackend.node, Bus.node, Location.node, Database.node],
 })
 
 // Signed out, only free OpenCode models are enabled. Clients default to the first available model, so keep
@@ -457,11 +462,7 @@ export function supportsImage(model: Pick<Info, "capabilities">) {
   return model.capabilities.input.some((item) => item.startsWith("image"))
 }
 
-export function compatibility(input: unknown): Compatibility | undefined {
-  if (typeof input === "string") return { reasoningField: input }
-  if (typeof input !== "object" || input === null || Array.isArray(input) || !("field" in input)) return undefined
-  return typeof input.field === "string" ? { reasoningField: input.field } : undefined
-}
+export { compatibility } from "./model-compatibility.js"
 
 export function parse(input: string): { providerID: Provider.ID; modelID: ID } {
   const index = input.indexOf("/")
@@ -499,7 +500,10 @@ export function resolveTypeDefault(
   provider: Provider.Info | undefined,
   models: Iterable<Info>,
   type: Model.Type,
+  acp = false,
 ): { readonly package?: string; readonly baseURL?: string } {
+  // An ACP provider runs its models through an agent, so its empty package means none rather than the default one.
+  if (acp && !provider?.package) return { package: "" }
   if (type === "realtime") return {}
   if (type === "chat") return { package: provider?.package || OPENAI_COMPATIBLE }
   const providerPkg = provider?.package

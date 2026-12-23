@@ -185,6 +185,7 @@ export const Plugin = {
         const info = (yield* jobs.wait({ id: input.id })).info
         if (!info || info.status === "running") return
         yield* sessions.synthetic({
+          result: true,
           id: input.notificationID,
           sessionID: input.sessionID,
           description: "Image generation",

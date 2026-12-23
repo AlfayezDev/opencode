@@ -12,11 +12,25 @@ import { Integration } from "@opencode/core/integration"
 import { Compatibility, ID, Info, Model, VariantID } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { Variant } from "@opencode/core/variant"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
+import { Agent } from "@opencode/core/agent"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Flag } from "@opencode/core/flag"
+import { Location } from "@opencode/core/location"
 import { ModelResolver } from "@opencode/core/model-resolver"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { AbsolutePath } from "@opencode/core/schema"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SessionStore } from "@opencode/core/session/store"
+import { Project } from "@opencode/schema/project"
+import { Session } from "@opencode/schema/session"
+import { Money } from "@opencode/schema/money"
+import { DateTime } from "effect"
 import { AISDK } from "@opencode/core/aisdk"
 import { Npm } from "@opencode/util/npm"
 import { withEnv } from "./fixture/env"
 import { noIdentities } from "./fixture/identity"
+import { location } from "./fixture/location"
 import { it } from "./lib/effect"
 import { languageModel } from "../../ai/test/lib/model"
 
@@ -2337,6 +2351,301 @@ describe("ModelResolver", () => {
       expect(ModelResolver.hasPackage(model(Provider.aisdk("@ai-sdk/openai")))).toBe(true)
       expect(ModelResolver.hasPackage(model("@opencode/ai/providers/custom"))).toBe(true)
       expect(ModelResolver.hasPackage(model(undefined))).toBe(false)
+    }),
+  )
+
+  it.effect("fallback includes ACP models while resolve keeps native-only fallback and rejects ACP loads", () =>
+    Effect.gen(function* () {
+      const agyID = Provider.ID.antigravity
+      const nativeID = Provider.ID.make("native")
+      const agyModel = Info.make({
+        ...model("", { providerID: agyID, modelID: "agy-1" }),
+        id: ID.make("agy-1"),
+        package: "",
+      })
+      const nativeModel = Info.make({
+        ...model("@opencode/ai/providers/openai-compatible", {
+          providerID: nativeID,
+          modelID: "native-1",
+          settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
+        }),
+        id: ID.make("native-1"),
+      })
+      const makeResolver = (entries: Info[], defaultModel: Info | undefined) => {
+        const providers = new Map<Provider.ID, Provider.Info>([
+          [agyID, Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" })],
+          [
+            nativeID,
+            Provider.Info.make({
+              ...Provider.Info.empty(nativeID),
+              activation: "enabled",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
+            }),
+          ],
+        ])
+        const resolverLayer = ModelResolver.layer.pipe(
+          Layer.provide(noIdentities),
+          Layer.provide(
+            Layer.mock(Provider.Service, {
+              get: (id) => Effect.succeed(providers.get(id)),
+              available: () => Effect.succeed(Array.from(providers.values())),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Model.Service, {
+              default: () => Effect.succeed(defaultModel),
+              available: () => Effect.succeed(entries),
+              get: (providerID, id) =>
+                Effect.succeed(entries.find((entry) => entry.providerID === providerID && entry.id === id)),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Integration.Service, {
+              revision: () => 0,
+              connection: {
+                active: () => Effect.undefined,
+                resolve: () => Effect.die("unused"),
+                key: () => Effect.die("unused"),
+                external: () => Effect.die("unused"),
+                activate: () => Effect.die("unused"),
+                remove: () => Effect.die("unused"),
+                status: () => Effect.die("unused"),
+              },
+              oauth: {
+                connect: () => Effect.die("unused"),
+                status: () => Effect.die("unused"),
+                complete: () => Effect.die("unused"),
+                cancel: () => Effect.die("unused"),
+              },
+              command: {
+                connect: () => Effect.die("unused"),
+                status: () => Effect.die("unused"),
+                cancel: () => Effect.die("unused"),
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(AISDK.Service, {
+              hook: { sdk: () => Effect.die("unused"), language: () => Effect.die("unused") },
+              model: () => Effect.die("unused"),
+            }),
+          ),
+          Layer.provide(Layer.mock(Npm.Service, {})),
+        )
+        return ModelResolver.Service.pipe(Effect.provide(resolverLayer))
+      }
+
+      // With ACP as the default ahead of native: fallback() returns ACP, resolve(undefined) stays on native.
+      const mixed = yield* makeResolver([agyModel, nativeModel], agyModel)
+      expect(yield* mixed.fallback()).toMatchObject({ providerID: agyID, id: "agy-1" })
+      expect(yield* mixed.resolve(undefined)).toMatchObject({ ref: { providerID: nativeID, id: "native-1" } })
+
+      // Explicitly resolving or loading an ACP model via ModelResolver still fails with ModelConfigurationError.
+      const explicitFailure = yield* mixed
+        .resolve(Model.Ref.make({ providerID: agyID, id: agyModel.id }))
+        .pipe(Effect.flip)
+      expect(explicitFailure).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+      const loadFailure = yield* mixed.resolveModel(agyModel).pipe(Effect.flip)
+      expect(loadFailure).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+
+      // With only ACP available: fallback() returns ACP, resolve(undefined) returns undefined instead of crashing.
+      const acpOnly = yield* makeResolver([agyModel], agyModel)
+      expect(yield* acpOnly.fallback()).toMatchObject({ providerID: agyID, id: "agy-1" })
+      expect(yield* acpOnly.resolve(undefined)).toBeUndefined()
+    }),
+  )
+
+  it.effect("SessionRunnerModel.select picks ACP models from agent, lastModel, and fallback", () =>
+    Effect.gen(function* () {
+      const agyID = Provider.ID.antigravity
+      const agyAgentModel = Info.make({
+        ...model("", { providerID: agyID, modelID: "agy-agent" }),
+        id: ID.make("agy-agent"),
+        package: "",
+      })
+      const agyLastModel = Info.make({
+        ...model("", { providerID: agyID, modelID: "agy-last" }),
+        id: ID.make("agy-last"),
+        package: "",
+      })
+      const agyFallbackModel = Info.make({
+        ...model("", { providerID: agyID, modelID: "agy-fallback" }),
+        id: ID.make("agy-fallback"),
+        package: "",
+      })
+      const available = () => Effect.succeed([agyAgentModel, agyLastModel, agyFallbackModel])
+      const session = Session.Info.make({
+        id: Session.ID.make("ses_acp_select"),
+        projectID: Project.ID.global,
+        title: "test",
+        cost: Money.USD.zero,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+        location: { directory: AbsolutePath.make("/acp-select") },
+      })
+
+      const nativeModel = Info.make({
+        ...model("@opencode/ai/providers/openai-compatible", {
+          providerID: Provider.ID.make("native"),
+          modelID: "native-1",
+          settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
+        }),
+        id: ID.make("native-1"),
+      })
+      const runWith = (options: {
+        agentModel?: Model.Ref
+        lastModel?: Model.Ref
+        nativeFallback?: Info
+        catalog?: Info[]
+      }) =>
+        AppNodeBuilder.build(SessionRunnerModel.node, [
+          AcpBackend.node.replace(
+            AcpBackend.layer().pipe(
+              Layer.provide(
+                Layer.mock(Provider.Service, {
+                  available: () =>
+                    Effect.succeed([
+                      Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" }),
+                      Provider.Info.make({
+                        ...Provider.Info.empty(nativeModel.providerID),
+                        activation: "enabled",
+                        package: "@opencode/ai/providers/openai-compatible",
+                      }),
+                    ]),
+                }),
+              ),
+            ),
+          ),
+          Flag.node.replace(Flag.testLayer([], { overrides: "antigravity" })),
+          ModelResolver.node.replace(
+            Layer.mock(ModelResolver.Service, {
+              fallback: () => Effect.succeed(agyFallbackModel),
+              nativeFallback: () => Effect.succeed(options.nativeFallback),
+              resolveModel: (selected) =>
+                selected.providerID === agyID
+                  ? Effect.fail(
+                      new ModelResolver.ModelConfigurationError({
+                        providerID: selected.providerID,
+                        modelID: selected.id,
+                        package: "",
+                        detail: "Antigravity is only available for direct session turns",
+                      }),
+                    )
+                  : Effect.die("unexpected native resolve"),
+            }),
+          ),
+          Agent.node.replace(
+            Layer.mock(Agent.Service, {
+              select: () =>
+                Effect.succeed({
+                  id: Agent.ID.make("build"),
+                  info: options.agentModel
+                    ? ({ id: Agent.ID.make("build"), model: options.agentModel } as Agent.Info)
+                    : undefined,
+                }),
+            }),
+          ),
+          PluginHooks.node.replace(
+            Layer.mock(PluginHooks.Service, {
+              trigger: ((_scope: string, _event: string, input: { model: Model.Ref }) =>
+                Effect.succeed({ model: input.model })) as never,
+            }),
+          ),
+          Location.node.replace(
+            Layer.succeed(Location.Service, Location.Service.of(location({ directory: session.location.directory }))),
+          ),
+          Identity.node.replace(noIdentities),
+          Provider.node.replace(
+            Layer.mock(Provider.Service, {
+              available: () =>
+                Effect.succeed([
+                  Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" }),
+                  Provider.Info.make({
+                    ...Provider.Info.empty(nativeModel.providerID),
+                    activation: "enabled",
+                    package: "@opencode/ai/providers/openai-compatible",
+                  }),
+                ]),
+            }),
+          ),
+          SessionStore.node.replace(
+            Layer.mock(SessionStore.Service, {
+              lastModel: () => Effect.succeed(options.lastModel),
+            }),
+          ),
+        ])
+      const runSelect = (options: {
+        agentModel?: Model.Ref
+        lastModel?: Model.Ref
+        nativeOnly?: boolean
+        nativeFallback?: Info
+        sessionModel?: Model.Ref
+      }) =>
+        SessionRunnerModel.Service.pipe(
+          Effect.flatMap((runner) =>
+            runner.select(
+              options.sessionModel ? { ...session, model: options.sessionModel } : session,
+              () => Effect.succeed([agyAgentModel, agyLastModel, agyFallbackModel, nativeModel]),
+              options.nativeOnly ? { nativeOnly: true } : undefined,
+            ),
+          ),
+          Effect.provide(runWith(options)),
+        )
+
+      expect(
+        yield* runSelect({
+          agentModel: Model.Ref.make({ providerID: agyID, id: agyAgentModel.id }),
+        }),
+      ).toMatchObject({ info: { providerID: agyID, id: "agy-agent" } })
+
+      expect(
+        yield* runSelect({
+          lastModel: Model.Ref.make({ providerID: agyID, id: agyLastModel.id }),
+        }),
+      ).toMatchObject({ info: { providerID: agyID, id: "agy-last" } })
+
+      expect(yield* runSelect({})).toMatchObject({ info: { providerID: agyID, id: "agy-fallback" } })
+
+      // nativeOnly skips implicit ACP (agent/lastModel/fallback) and uses nativeFallback or fails with ModelNotSelectedError.
+      expect(
+        yield* runSelect({
+          agentModel: Model.Ref.make({ providerID: agyID, id: agyAgentModel.id }),
+          lastModel: Model.Ref.make({ providerID: agyID, id: agyLastModel.id }),
+          nativeOnly: true,
+          nativeFallback: nativeModel,
+        }),
+      ).toMatchObject({ info: { providerID: nativeModel.providerID, id: "native-1" } })
+
+      const nativeMissing = yield* runSelect({
+        agentModel: Model.Ref.make({ providerID: agyID, id: agyAgentModel.id }),
+        nativeOnly: true,
+        nativeFallback: undefined,
+      }).pipe(Effect.flip)
+      expect(nativeMissing).toBeInstanceOf(SessionRunnerModel.ModelNotSelectedError)
+
+      // SessionRunnerModel.resolve() still rejects ACP models (both implicit default and explicit session.model).
+      const implicitResolveFail = yield* SessionRunnerModel.Service.pipe(
+        Effect.flatMap((runner) =>
+          runner.resolve(session, available, { kind: "primary", agent: Agent.ID.make("build") }),
+        ),
+        Effect.provide(runWith({})),
+        Effect.flip,
+      )
+      expect(implicitResolveFail).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+
+      const explicitResolveFail = yield* SessionRunnerModel.Service.pipe(
+        Effect.flatMap((runner) =>
+          runner.resolve(
+            { ...session, model: Model.Ref.make({ providerID: agyID, id: agyAgentModel.id }) },
+            available,
+            { kind: "generate", agent: Agent.ID.make("build"), nativeOnly: true },
+          ),
+        ),
+        Effect.provide(runWith({ nativeFallback: nativeModel })),
+        Effect.flip,
+      )
+      expect(explicitResolveFail).toBeInstanceOf(ModelResolver.ModelConfigurationError)
     }),
   )
 })

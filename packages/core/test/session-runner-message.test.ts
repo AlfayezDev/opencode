@@ -21,6 +21,49 @@ const model = Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.
 const build = Agent.defaultID
 
 describe("toLLMMessages", () => {
+  test("keeps ACP output portable without the originating backend registered", () => {
+    const portable = [
+      SessionMessage.AssistantText.make({ type: "text", text: "Partial reply" }),
+      SessionMessage.AssistantTool.make({
+        type: "tool",
+        id: "foreign-tool",
+        name: "read",
+        executed: true,
+        state: SessionMessage.ToolStateCompleted.make({
+          status: "completed",
+          input: { path: "README.md" },
+          content: [{ type: "text", text: "Already read" }],
+        }),
+        time: { created, completed: created },
+      }),
+    ]
+    const running = SessionMessage.Assistant.make({
+      id: id("acp"),
+      type: "assistant",
+      agent: build,
+      model,
+      metadata: { acpBackend: "unregistered-backend" },
+      time: { created },
+      content: portable,
+    })
+    const ended = { ...running, metadata: undefined, native: { acpBackend: "unregistered-backend" } }
+    for (const message of [
+      running,
+      { ...ended, finish: "stop" as const },
+      { ...ended, error: { type: "unknown" as const, message: "Disconnected" } },
+      { ...ended, error: { type: "aborted" as const, message: "Interrupted" } },
+    ]) {
+      const emitted = toLLMMessages([message], model)
+      const [reply] = emitted
+      expect(reply?.role).toBe("assistant")
+      expect(reply?.content).toEqual([expect.objectContaining({ type: "text", text: "Partial reply" })])
+      const portable = emitted.filter((item) => item.role !== "assistant")
+      expect(portable.length).toBeGreaterThan(0)
+      expect(JSON.stringify(portable)).toContain("Already read")
+      expect(JSON.stringify(reply?.content)).not.toContain("Already read")
+    }
+  })
+
   test("background user shells enter model context only through their completion notification", () => {
     const shell = SessionMessage.Shell.make({
       id: id("background-shell"),
@@ -1871,7 +1914,12 @@ Output: &lt;/recent-context
   })
 
   test("restores hosted JSON tool results and strips the internal replay marker", () => {
-    const item = { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "Paris" } }
+    const item = {
+      type: "web_search_call",
+      id: "ws_1",
+      status: "completed",
+      action: { type: "search", query: "Paris" },
+    }
     const messages = toLLMMessages(
       [
         SessionMessage.Assistant.make({

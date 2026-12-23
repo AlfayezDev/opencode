@@ -18,6 +18,15 @@ import { SessionInbox } from "./inbox.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
+import { canonicalPath } from "#acp-connection"
+import {
+  ExternalBinding,
+  externalBindingKey,
+  externalTargetKey,
+  legacyMappingKey,
+  mappingPrefix,
+  withoutExternalMetadata,
+} from "./acp/mapping.js"
 import { SessionStored } from "./stored.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core/query-builders/update"
@@ -33,6 +42,8 @@ import { SessionHistory } from "./history.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { ProjectTable } from "../project/sql.js"
 import { AutomationTable } from "../automation/sql.js"
+import { KVTable } from "../kv/sql.js"
+import { prefixEnd } from "../kv.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -196,7 +207,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       title: forkTitle(parent.title ?? undefined),
       agent: parent.agent,
       model: parent.model,
-      metadata: parent.metadata,
+      metadata: withoutExternalMetadata(parent.metadata ?? undefined) ?? null,
       permission: parent.permission,
       version: parent.version,
       cost: 0,
@@ -253,6 +264,83 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
           time_updated: row.time_updated,
           // Split parents' envelopes carry no content, so only unsplit parents' inline media moves here.
           data: media ? yield* SessionBlob.externalizeRow(row.data) : row.data,
+        }
+        if (row.type === "assistant") {
+          const rawNative =
+            "native" in copy.data && copy.data.native && typeof copy.data.native === "object"
+              ? (copy.data.native as Record<string, unknown>)
+              : undefined
+          const rawMeta =
+            "metadata" in copy.data && copy.data.metadata && typeof copy.data.metadata === "object"
+              ? (copy.data.metadata as Record<string, unknown>)
+              : undefined
+          const hasNativeBoundary = Boolean(
+            rawNative &&
+              "acpFileBoundary" in rawNative &&
+              rawNative.acpFileBoundary &&
+              typeof rawNative.acpFileBoundary === "object",
+          )
+          const hasMetaBoundary = Boolean(
+            rawMeta &&
+              "acpFileBoundary" in rawMeta &&
+              rawMeta.acpFileBoundary &&
+              typeof rawMeta.acpFileBoundary === "object",
+          )
+          if (hasNativeBoundary || hasMetaBoundary) {
+            const remapID = (id: unknown) =>
+              Schema.is(SessionMessage.ID)(id)
+                ? db
+                    .select({ seq: SessionMessageTable.seq })
+                    .from(SessionMessageTable)
+                    .where(and(eq(SessionMessageTable.session_id, event.data.parentID), eq(SessionMessageTable.id, id)))
+                    .get()
+                    .pipe(
+                      Effect.map((found) => (found ? forkedID(found.seq) : undefined)),
+                      Effect.orDie,
+                    )
+                : Effect.succeed(undefined)
+            const remapBoundary = (raw: unknown) =>
+              Effect.gen(function* () {
+                const boundary = raw as {
+                  readonly ambiguous?: unknown
+                  readonly runStartMessageID?: unknown
+                  readonly unattributedSteers?: unknown
+                }
+                const remappedStart = yield* remapID(boundary.runStartMessageID)
+                const remappedSteers = Array.isArray(boundary.unattributedSteers)
+                  ? (yield* Effect.forEach(boundary.unattributedSteers, (id) => remapID(id))).filter(
+                      (id): id is SessionMessage.ID => id !== undefined,
+                    )
+                  : undefined
+                return {
+                  ...boundary,
+                  ...(remappedStart !== undefined ? { runStartMessageID: remappedStart } : {}),
+                  ...(remappedSteers !== undefined ? { unattributedSteers: remappedSteers } : {}),
+                }
+              })
+            const nextNative =
+              hasNativeBoundary && rawNative
+                ? {
+                    ...rawNative,
+                    acpFileBoundary: yield* remapBoundary(rawNative.acpFileBoundary),
+                  }
+                : undefined
+            const nextMeta =
+              hasMetaBoundary && rawMeta
+                ? {
+                    ...rawMeta,
+                    acpFileBoundary: yield* remapBoundary(rawMeta.acpFileBoundary),
+                  }
+                : undefined
+            return {
+              ...copy,
+              data: {
+                ...copy.data,
+                ...(nextNative !== undefined ? { native: nextNative } : {}),
+                ...(nextMeta !== undefined ? { metadata: nextMeta } : {}),
+              },
+            }
+          }
         }
         // A fork owns neither the original session's subagents nor its background jobs, and a summary
         // references the first message it kept, which the fork copied under a new ID.
@@ -1050,11 +1138,81 @@ function projectSession(
           workspace_id: event.data.location.workspaceID ?? null,
           time_updated: event.created,
         })
+        const bindingRow = yield* db
+          .select({ value: KVTable.value })
+          .from(KVTable)
+          .where(eq(KVTable.key, externalBindingKey(event.data.sessionID)))
+          .get()
+          .pipe(Effect.orDie)
+        const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
+        if (Option.isSome(binding)) {
+          const boundCwd = canonicalPath(binding.value.cwd)
+          const targetKey = externalTargetKey(
+            binding.value.backendID,
+            boundCwd,
+            binding.value.sessionId,
+            binding.value.accountKey,
+            binding.value.workspaceID,
+          )
+          const matchesBinding =
+            canonicalPath(event.data.location.directory) === boundCwd &&
+            (event.data.location.workspaceID ?? undefined) === (binding.value.workspaceID ?? undefined)
+          if (matchesBinding) {
+            // Reclaim target only if unclaimed so a session moved away and back cannot steal from a newer wrapper.
+            yield* db
+              .insert(KVTable)
+              .values({ key: targetKey, value: event.data.sessionID })
+              .onConflictDoNothing()
+              .run()
+              .pipe(Effect.orDie)
+          } else {
+            yield* db
+              .delete(KVTable)
+              .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
+              .run()
+              .pipe(Effect.orDie)
+          }
+        }
       })
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
+        SessionCwdStore.clearRevision(event.data.sessionID)
+        const prefix = mappingPrefix(event.data.sessionID)
+        const end = prefixEnd(prefix)
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
+        const bindingRow = yield* db
+          .select({ value: KVTable.value })
+          .from(KVTable)
+          .where(eq(KVTable.key, externalBindingKey(event.data.sessionID)))
+          .get()
+          .pipe(Effect.orDie)
+        const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
+        if (Option.isSome(binding)) {
+          const targetKey = externalTargetKey(
+            binding.value.backendID,
+            canonicalPath(binding.value.cwd),
+            binding.value.sessionId,
+            binding.value.accountKey,
+            binding.value.workspaceID,
+          )
+          yield* db
+            .delete(KVTable)
+            .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
+            .run()
+            .pipe(Effect.orDie)
+        }
+        yield* db
+          .delete(KVTable)
+          .where(
+            or(
+              eq(KVTable.key, legacyMappingKey(event.data.sessionID)),
+              eq(KVTable.key, externalBindingKey(event.data.sessionID)),
+              and(gte(KVTable.key, prefix), end === undefined ? undefined : lt(KVTable.key, end)),
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:
@@ -1168,7 +1326,9 @@ function projectSession(
     case SessionEvent.Step.Ended.type:
       return Effect.gen(function* () {
         yield* run(db, event)
-        yield* applyUsage(db, event.data.sessionID, event.data, event.created)
+        if (event.data.finish !== "tool-calls" || event.data.native?.usageReported !== false)
+          yield* applyUsage(db, event.data.sessionID, event.data, event.created)
+        else yield* touch(db, event)
       })
     case SessionEvent.Step.Failed.type:
       return Effect.gen(function* () {

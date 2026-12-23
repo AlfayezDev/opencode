@@ -3,6 +3,7 @@ export * as SessionRunner from "./index.js"
 import type { FileSystem } from "../../filesystem.js"
 import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"
+import { Bus } from "../../bus.js"
 import { SessionSchema } from "../schema.js"
 import type { Promotable, Reach } from "../inbox.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
@@ -44,6 +45,11 @@ export const reach = (at: Position, entering: boolean, promotable: Promotable): 
   return promotable === "steer" ? "control" : "input"
 }
 
+export const ExecutionIdle = Bus.ephemeral({
+  type: "session.execution.idle",
+  schema: { sessionID: SessionSchema.ID },
+})
+
 /** Runs one local continuation from already-recorded Session history. */
 export interface Interface {
   /** Drains eligible durable work, returning transient state when execution must continue at a new Location. */
@@ -57,6 +63,10 @@ export interface Interface {
     readonly interruption?: () => "user" | "shutdown" | undefined
     /** Records that the drain is about to stop itself deliberately, e.g. because the user declined a tool call. */
     readonly stopReason?: (reason: "user") => Effect.Effect<void>
+    /** Active sessions currently draining, for checking descendant work when going idle. */
+    readonly active?: Effect.Effect<ReadonlySet<SessionSchema.ID>>
+    /** Rings the doorbell when a failed turn deferred a waiting control that still needs to settle. */
+    readonly wakeControl?: Effect.Effect<void>
   }) => Effect.Effect<DrainResult, RunError>
 }
 

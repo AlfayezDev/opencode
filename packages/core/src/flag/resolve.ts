@@ -50,7 +50,7 @@ export function resolve(input: {
     input.entries.findLast(
       (entry): entry is Document => entry.type === "document" && entry.info.experimental?.all_flags !== undefined,
     )?.info.experimental?.all_flags === true
-  return Record.map(ConfigFlag.registry, (_, key): State => {
+  const flags = Record.map(ConfigFlag.registry, (_, key): State => {
     if (ConfigFlag.localOnly.has(key) && !onByDefault(input.channel)) return { enabled: false, source: "default" }
     const optInOnly = ConfigFlag.optInOnly.has(key)
     const override = env.get(key) ?? (all && !optInOnly ? true : undefined)
@@ -63,4 +63,8 @@ export function resolve(input: {
           : [!optInOnly && onByDefault(input.channel), "default"]
     return { enabled, source }
   })
+  // Explicit Antigravity selections can generate text on every channel unless separately disabled.
+  if (flags.acp_generate_text.source === "default")
+    return { ...flags, acp_generate_text: { ...flags.acp_generate_text, enabled: flags.antigravity.enabled } }
+  return flags
 }

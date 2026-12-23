@@ -3769,7 +3769,7 @@ describe("ShellTool stopped", () => {
   )
 
   // Starts a call whose daemon command is slow to be created, and returns once the daemon was asked for it.
-  const startSlowCall = (registry: Interface, id: string) =>
+  const startSlowCall = (registry: Interface, id: string, bridged = false) =>
     Effect.gen(function* () {
       let release = () => {}
       if (fake) fake.holdCreate.until = new Promise<void>((resolve) => (release = resolve))
@@ -3777,6 +3777,7 @@ describe("ShellTool stopped", () => {
       const cancel = SessionStep.makeCancel()
       const fiber = yield* executeTool(registry, {
         ...call({ command: idleCommand }, id),
+        bridged,
         cancel: cancel.effect,
       }).pipe(Effect.forkChild({ startImmediately: true }))
       while (!fake?.ops.includes("create_pipe")) yield* Effect.promise(() => Bun.sleep(2))
@@ -3898,6 +3899,73 @@ describe("ShellTool stopped", () => {
             )
           }),
       )
+
+  fakeDaemonIt.live("stops a bridged foreground call during handoff", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const pty = yield* PersistentPty.Service
+          const call = yield* startSlowCall(registry, "acp_bridge_test", true)
+          yield* call.release
+          while (fake!.waiters(fake!.processes[0]?.id ?? -1) === 0) yield* Effect.sleep(2)
+          expect(fake?.processes[0]?.pipe?.metadata).toMatchObject({
+            metadata: { sessionID, callID: "acp_bridge_test", bridged: true },
+          })
+          expect(yield* pty.handoff()).not.toBeNull()
+          yield* Fiber.interrupt(call.fiber)
+          expect(fake?.processes[0]?.lifecycle.status).toBe("exited")
+          expect(fake?.requests).toContainEqual(expect.objectContaining({ op: "signal", signal: "SIGTERM" }))
+        }),
+      )
+    }),
+  )
+
+  for (const scenario of [
+    { name: "bridged foreground", bridged: true, detached: false, survives: false },
+    { name: "bridged background", bridged: true, detached: true, survives: true },
+    { name: "native foreground", bridged: false, detached: false, survives: true },
+  ]) {
+    fakeDaemonIt.live(`a ${scenario.name} job ${scenario.survives ? "survives" : "stops"} registry handoff`, () =>
+      withTempDir((tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const scope = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+            const jobs = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+            yield* registerToolPlugin(ShellTool.Plugin).pipe(
+              Effect.provideService(Job.Service, jobs),
+              Effect.provideService(
+                RipgrepBinary.Service,
+                RipgrepBinary.Service.of({
+                  filepath: Effect.succeed(path.join(ripgrepDirectory, "rg")),
+                  installed: Effect.succeed(path.join(ripgrepDirectory, "rg")),
+                }),
+              ),
+            )
+            const pty = yield* PersistentPty.Service
+            const call = yield* startSlowCall(registry, "call_registry", scenario.bridged)
+            yield* call.release
+            while (fake!.waiters(fake!.processes[0]?.id ?? -1) === 0) yield* Effect.sleep(2)
+            const process = fake!.processes[0]!
+            const shellID = String(process.pipe?.metadata.id)
+            if (scenario.detached) {
+              yield* jobs.background(shellID)
+              yield* Fiber.join(call.fiber)
+            }
+            expect(yield* pty.handoff()).not.toBeNull()
+            yield* Scope.close(scope, Exit.void)
+            expect(process.lifecycle.status).toBe(scenario.survives ? "running" : "exited")
+            expect(fake?.requests.some((request) => request.op === "signal" && request.id === process.id)).toBe(
+              !scenario.survives,
+            )
+            if (!scenario.detached) yield* Fiber.interrupt(call.fiber)
+          }),
+        )
+      }),
+    )
+  }
 
   fakeDaemonIt.live("hands off only commands the daemon runs, never one on another machine", () =>
     withTempDir((tmp) => {
@@ -4146,38 +4214,40 @@ describe("ShellTool persistent shells", () => {
     { timeout: 15_000 },
   )
 
-  subagentJoinCodeModeIt.live("returns a persistent Code Mode handle when timeout is omitted under codemode_shell_timeout", () =>
-    withTempDir((tmp) => {
-      reset()
-      return withSession(tmp.path, (registry) =>
-        Effect.gen(function* () {
-          const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
-          const context: Context = {
-            sessionID,
-            ...toolIdentity,
-            id: CallID.make("call-persistent-codemode-omitted"),
-            progress: () => Effect.void,
-            tool: noToolCalls,
-            codemode: true,
-          }
-          const phases = durablePhases(info.execute)!
-          const data = yield* phases.start({ command: idleCommand, persistent: true }, context)
-          expect(data).toMatchObject({ timeout: 0, background: true, persistent: true })
-          const shellID = String((data as { shellID: string }).shellID)
-          const settled = yield* phases.wait(data, context)
-          expect(settled.output).toMatchObject({
-            shellID,
-            pid: expect.any(Number),
-            fullOutputPath: expect.any(String),
-          })
-          const shell = yield* Shell.Service
-          const jobs = yield* Job.Service
-          expect((yield* shell.get(ID.make(shellID))).status).toBe("running")
-          yield* jobs.cancel(shellID, { quiet: true })
-          yield* shell.stop(ID.make(shellID), "killed").pipe(Effect.ignore)
-        }),
-      )
-    }),
+  subagentJoinCodeModeIt.live(
+    "returns a persistent Code Mode handle when timeout is omitted under codemode_shell_timeout",
+    () =>
+      withTempDir((tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const info = (yield* registry.list()).find((tool) => tool.id === "shell")!
+            const context: Context = {
+              sessionID,
+              ...toolIdentity,
+              id: CallID.make("call-persistent-codemode-omitted"),
+              progress: () => Effect.void,
+              tool: noToolCalls,
+              codemode: true,
+            }
+            const phases = durablePhases(info.execute)!
+            const data = yield* phases.start({ command: idleCommand, persistent: true }, context)
+            expect(data).toMatchObject({ timeout: 0, background: true, persistent: true })
+            const shellID = String((data as { shellID: string }).shellID)
+            const settled = yield* phases.wait(data, context)
+            expect(settled.output).toMatchObject({
+              shellID,
+              pid: expect.any(Number),
+              fullOutputPath: expect.any(String),
+            })
+            const shell = yield* Shell.Service
+            const jobs = yield* Job.Service
+            expect((yield* shell.get(ID.make(shellID))).status).toBe("running")
+            yield* jobs.cancel(shellID, { quiet: true })
+            yield* shell.stop(ID.make(shellID), "killed").pipe(Effect.ignore)
+          }),
+        )
+      }),
   )
 
   subagentJoinCodeModeNoTimeoutIt.live(
@@ -4202,7 +4272,11 @@ describe("ShellTool persistent shells", () => {
             expect(persistent.status).toBe("completed")
             const parsed = JSON.parse(persistent.output.output)
             expect(parsed.shellID).toMatch(/^sh_/)
-            expect(parsed).toMatchObject({ pid: expect.any(Number), fullOutputPath: expect.any(String), truncated: false })
+            expect(parsed).toMatchObject({
+              pid: expect.any(Number),
+              fullOutputPath: expect.any(String),
+              truncated: false,
+            })
             const shellID = String(parsed.shellID)
             const jobs = yield* Job.Service
             const shell = yield* Shell.Service
@@ -4260,12 +4334,7 @@ describe("ShellTool persistent shells", () => {
     { timeout: 15_000 },
   )
 
-  const executePersistentShell = (
-    registry: Interface,
-    sessionID: Session.ID,
-    callID: string,
-    command = helloCommand,
-  ) =>
+  const executePersistentShell = (registry: Interface, sessionID: Session.ID, callID: string, command = helloCommand) =>
     executeTool(registry, {
       ...call({ command, persistent: true }, callID),
       sessionID,
@@ -4342,9 +4411,7 @@ describe("ShellTool persistent shells", () => {
             expect(notice?.payload.metadata).not.toHaveProperty("persistent")
           }
           expect(
-            (yield* jobs.pendingBackground).filter(
-              (item) => item.id === idleShellID || item.id === settlingShellID,
-            ),
+            (yield* jobs.pendingBackground).filter((item) => item.id === idleShellID || item.id === settlingShellID),
           ).toEqual([])
 
           if (subagent.notificationID) yield* jobs.completeBackground(subagent.notificationID)

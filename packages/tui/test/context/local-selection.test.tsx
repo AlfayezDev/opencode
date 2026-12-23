@@ -2,6 +2,41 @@ import { expect, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { json } from "../fixture/tui-client"
 
+test("automatic fallback selects ACP models in normal catalog order on cold start", async () => {
+  await using setup = await renderLocal({
+    models: [{ ...model("acp"), providerID: "antigravity" }, model("native")],
+    fetch: (url) =>
+      url.pathname === "/api/provider"
+        ? json({
+            location: { directory: url.searchParams.get("location[directory]") },
+            data: [
+              { id: "antigravity", name: "ACP", package: "", activation: "enabled" },
+              { id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" },
+            ],
+          })
+        : undefined,
+  })
+  expect(setup.local.model.current()).toEqual({ providerID: "antigravity", modelID: "acp" })
+
+  await using configured = await renderLocal({
+    models: [{ ...model("local-acp"), providerID: "custom-acp" }, model("native")],
+    fetch: (url) => {
+      if (url.pathname === "/api/config")
+        return json([{ type: "document", info: { providers: { "custom-acp": { acp: { command: ["custom-acp"] } } } } }])
+      if (url.pathname === "/api/provider")
+        return json({
+          location: { directory: url.searchParams.get("location[directory]") },
+          data: [
+            { id: "custom-acp", name: "Custom ACP", package: "", activation: "enabled" },
+            { id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" },
+          ],
+        })
+      return undefined
+    },
+  })
+  expect(configured.local.model.current()).toEqual({ providerID: "custom-acp", modelID: "local-acp" })
+})
+
 test("cycles all recent models in a stable order in both directions", async () => {
   await using setup = await renderLocal({
     models: [model("first"), model("second"), model("third")],

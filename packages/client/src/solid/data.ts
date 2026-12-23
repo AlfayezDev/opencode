@@ -1344,8 +1344,10 @@ export function createData(config: CreateDataInput) {
           assistant.finish = event.data.finish
           assistant.rawFinish = event.data.rawFinish
           assistant.native = event.data.native
-          assistant.cost = event.data.cost
-          assistant.tokens = event.data.tokens
+          if (event.data.finish !== "tool-calls" || event.data.native?.usageReported !== false) {
+            assistant.cost = event.data.cost
+            assistant.tokens = event.data.tokens
+          }
           if (event.data.snapshot) assistant.snapshot = { ...assistant.snapshot, end: event.data.snapshot }
         })
         return

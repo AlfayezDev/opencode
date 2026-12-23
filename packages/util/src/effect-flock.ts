@@ -1,7 +1,7 @@
 import path from "path"
 import os from "os"
 import { randomUUID } from "crypto"
-import { Context, Effect, Function, Layer, Option, Schedule, Schema } from "effect"
+import { Cause, Context, Effect, Exit, Function, Layer, Option, Schedule, Schema } from "effect"
 import type { FileSystem, Scope } from "effect"
 import type { PlatformError } from "effect/PlatformError"
 import { FSUtil } from "./fs-util.js"
@@ -49,15 +49,6 @@ export namespace EffectFlock {
   const DEFAULT_TIMEOUT_MS = 5 * 60_000
   const BASE_DELAY_MS = 100
   const MAX_DELAY_MS = 2_000
-
-  const retrySchedule = (timeoutMs: number) =>
-    Schedule.min([
-      Schedule.exponential(BASE_DELAY_MS, 1.7),
-      Schedule.spaced(Math.min(MAX_DELAY_MS, Math.max(BASE_DELAY_MS, Math.floor(timeoutMs / 10)))),
-    ]).pipe(
-      Schedule.jittered,
-      Schedule.while((meta) => meta.elapsed < timeoutMs),
-    )
 
   // ---------------------------------------------------------------------------
   // Lock metadata schema
@@ -242,25 +233,6 @@ export namespace EffectFlock {
           }),
         )
 
-      // -- retry wrapper (preserves Handle type) --
-
-      const acquireHandle = (
-        lockfile: string,
-        key: string,
-        options: { staleMs: number; timeoutMs: number },
-      ): Effect.Effect<Handle, LockError> =>
-        tryAcquireLockDir(lockfile, key, options.staleMs).pipe(
-          Effect.retry({
-            while: (err) => err._tag === "NotAcquired",
-            schedule: retrySchedule(options.timeoutMs),
-          }),
-          Effect.catchTag("NotAcquired", () => Effect.fail(new LockTimeoutError({ key }))),
-          Effect.timeoutOrElse({
-            duration: options.timeoutMs,
-            orElse: () => Effect.fail(new LockTimeoutError({ key })),
-          }),
-        )
-
       // -- release --
 
       const release = (handle: Handle) =>
@@ -292,9 +264,31 @@ export namespace EffectFlock {
 
         const lockfile = path.join(lockDir, Hash.fast(key) + ".lock")
 
-        // acquireRelease: acquire is uninterruptible, release is guaranteed
-        const handle = yield* Effect.acquireRelease(acquireHandle(lockfile, key, { staleMs, timeoutMs }), (handle) =>
-          release(handle),
+        // Keep each atomic lock attempt and finalizer registration uninterruptible while letting
+        // callers interrupt backoff sleeps between contested acquisition attempts.
+        const handle = yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const deadline = wall() + timeoutMs
+            let delay = BASE_DELAY_MS
+            while (true) {
+              const attempt = yield* Effect.exit(tryAcquireLockDir(lockfile, key, staleMs))
+              if (Exit.isSuccess(attempt)) {
+                yield* Effect.addFinalizer(() => release(attempt.value))
+                return attempt.value
+              }
+              const err = Cause.findErrorOption(attempt.cause)
+              if (Option.isNone(err) || err.value._tag !== "NotAcquired") {
+                return yield* Effect.failCause(attempt.cause).pipe(
+                  Effect.catchTag("NotAcquired", () => Effect.fail(new LockTimeoutError({ key }))),
+                )
+              }
+              const remaining = deadline - wall()
+              if (remaining <= 0) return yield* new LockTimeoutError({ key })
+              const wait = Math.min(delay, remaining)
+              yield* restore(Effect.sleep(wait))
+              delay = Math.min(MAX_DELAY_MS, Math.max(BASE_DELAY_MS, Math.floor(delay * 1.7)))
+            }
+          }),
         )
 
         // Heartbeat fiber — scoped, so it's interrupted before release runs

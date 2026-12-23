@@ -28,6 +28,13 @@ export function useRichMedia() {
   return () => flagEnabled("rich_media", config.data.experimental, app.channel)
 }
 
+/** Reactive accessor for the `acp_external_sessions` feature flag. */
+export function useAcpExternalSessions() {
+  const config = useConfig()
+  const app = useTuiApp()
+  return () => flagEnabled("acp_external_sessions", config.data.experimental, app.channel)
+}
+
 /**
  * Whether the transcript shows the files tools return: with rich media unless `session.image_preview` is false, and
  * otherwise only when it is true.

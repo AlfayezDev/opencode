@@ -17,6 +17,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { SessionID } from "@opencode/schema/session-id"
 import { AbsolutePath } from "@opencode/schema/schema"
+import { isRecord } from "@opencode/util/record"
 
 export type Subscriber<D extends Event.Definition = Event.Definition> = (event: Event.Payload<D>) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
@@ -100,6 +101,16 @@ const requireAggregateID = (type: string, aggregate: string, data: unknown) => {
 const decodeStoredData = (definition: Event.DurableDefinition, data: unknown) =>
   Schema.decodeUnknownSync(definition.data)(SessionLegacy.event(definition.type, data))
 
+// Durable event rows have no envelope column. Keep metadata alongside the encoded payload so
+// replay can rebuild message metadata even if the assistant never reached a terminal event.
+const encodeStoredData = (definition: Event.DurableDefinition, event: Event.Payload) => {
+  const data = Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>
+  return event.metadata === undefined ? data : { ...data, $metadata: event.metadata }
+}
+
+const storedMetadata = (event: SerializedEvent) =>
+  isRecord(event.data.$metadata) ? { metadata: event.data.$metadata } : {}
+
 const decodeSerializedEvent = (event: SerializedEvent): Event.Payload => {
   const definition = Durable.get(event.type)
   if (!definition?.durable) {
@@ -109,6 +120,7 @@ const decodeSerializedEvent = (event: SerializedEvent): Event.Payload => {
     id: event.id,
     created: event.created ?? 0,
     type: definition.type,
+    ...storedMetadata(event),
     durable: envelope(event.aggregateID, event.seq, definition.durable.version),
     data: decodeStoredData(definition, event.data),
   }
@@ -203,6 +215,12 @@ export interface Interface {
   }) => Stream.Stream<LogItem>
   /** @deprecated Use `subscribe()` and consume the returned stream. */
   readonly listen: (listener: Subscriber) => Effect.Effect<Unsubscribe>
+  /**
+   * Conservative synchronous observer invoked inside a durable event's write transaction
+   * immediately before SQLite commits (and before async listeners run), so in-process
+   * dispatch fences always observe pending mutations before changed rows become visible.
+   */
+  readonly onCommitted: (listener: (event: Event.Payload) => void) => () => void
   /** Registers a projector run inside each event's commit; the returned effect unregisters it. */
   readonly project: <D extends Event.Definition>(definition: D, projector: Subscriber<D>) => Effect.Effect<Unsubscribe>
   readonly replay: (
@@ -241,6 +259,16 @@ export function configured(options?: Options) {
         }
         const projectors = new Map<string, Subscriber[]>()
         const listeners = new Array<Subscriber>()
+        const committedListeners = new Set<(event: Event.Payload) => void>()
+        const notifyCommitted = (event: Event.Payload) => {
+          for (const listener of [...committedListeners]) {
+            try {
+              listener(event)
+            } catch {
+              // Synchronous commit observers must never fail an already-committed durable event.
+            }
+          }
+        }
         const durableLocks = KeyedMutex.makeUnsafe<string>()
         const { db } = yield* Database.Service
         const logReadPageSize = options?.logReadPageSize ?? 512
@@ -362,8 +390,7 @@ export function configured(options?: Options) {
                         // Replay validates the supplied sequence against the owner's actual cursor.
                         const row = input ? yield* cursor(db, aggregateID) : undefined
                         const latest = input ? (row?.seq ?? -1) : yield* latestSequence(db, aggregateID)
-                        const encode = (item: PendingEvent<E>) =>
-                          Schema.encodeUnknownSync(item.definition.data)(item.event.data) as Record<string, unknown>
+                        const encode = (item: PendingEvent<E>) => encodeStoredData(item.definition, item.event)
                         if (input?.strictOwner && row?.ownerID && row.ownerID !== input.ownerID) {
                           yield* Effect.die(
                             new InvalidDurableEventError({
@@ -479,6 +506,9 @@ export function configured(options?: Options) {
                           .run()
                           .pipe(Effect.orDie)
                         if (persist) yield* db.insert(EventTable).values(rows).run().pipe(Effect.orDie)
+                        // Fire synchronous observers before SQLite commits so no reader can observe
+                        // the committed rows ahead of an in-process dispatch invalidation fence.
+                        for (const event of queued) notifyCommitted(event)
                         return { events: queued, route }
                       }),
                     { behavior: "immediate" },
@@ -638,6 +668,7 @@ export function configured(options?: Options) {
                   id: event.id,
                   created: event.created ?? 0,
                   type: definition.type,
+                  ...storedMetadata(event),
                   data: decodeStoredData(definition, event.data),
                 } as Event.Payload
                 const committed = yield* commitDurableEvents([{ definition, event: payload }], event.aggregateID, {
@@ -871,12 +902,20 @@ export function configured(options?: Options) {
             })
           })
 
+        const onCommitted = (listener: (event: Event.Payload) => void) => {
+          committedListeners.add(listener)
+          return () => {
+            committedListeners.delete(listener)
+          }
+        }
+
         return Service.of({
           publish,
           publishAll,
           subscribe,
           log,
           listen,
+          onCommitted,
           project,
           replay,
           remove,

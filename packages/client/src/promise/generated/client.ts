@@ -401,6 +401,12 @@ import type {
   ConfigShellsOutput,
   ExperimentalConfigUpdateInput,
   ExperimentalConfigUpdateOutput,
+  ExperimentalAcpBackendsInput,
+  ExperimentalAcpBackendsOutput,
+  ExperimentalAcpSessionsInput,
+  ExperimentalAcpSessionsOutput,
+  ExperimentalAcpOpenInput,
+  ExperimentalAcpOpenOutput,
 } from "./types.js"
 import { ClientError } from "./client-error.js"
 
@@ -2422,6 +2428,45 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [400, 401, 404],
               empty: true,
+            },
+            requestOptions,
+          ),
+      },
+      acp: {
+        backends: (input?: ExperimentalAcpBackendsInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalAcpBackendsOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/acp/backends`,
+              query: { location: input?.["location"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        sessions: (input: ExperimentalAcpSessionsInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalAcpSessionsOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/acp/backends/${encodeURIComponent(input.backend)}/sessions`,
+              query: { location: input["location"], cursor: input["cursor"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        open: (input: ExperimentalAcpOpenInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalAcpOpenOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/acp/backends/${encodeURIComponent(input.backend)}/sessions/open`,
+              query: { location: input["location"] },
+              body: { sessionId: input["sessionId"], title: input["title"], accountContext: input["accountContext"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 503],
+              empty: false,
             },
             requestOptions,
           ),

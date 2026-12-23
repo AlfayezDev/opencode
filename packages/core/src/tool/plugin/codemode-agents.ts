@@ -162,13 +162,13 @@ export const Plugin = {
               sessionID,
               ...(cursor?.afterSeq === undefined ? {} : { afterSeq: cursor.afterSeq }),
             })
-            .pipe(Effect.map((messages) => SubagentCompletion.texts(messages)))
+            .pipe(Effect.flatMap((messages) => SubagentCompletion.joinTexts(sessionID, messages, sessions.messages)))
         : sessions.messages({ sessionID, order: "asc" }).pipe(
-            Effect.map((messages) => {
+            Effect.flatMap((messages) => {
               const index =
                 cursor?.afterID === undefined ? -1 : messages.findIndex((message) => message.id === cursor.afterID)
-              if (cursor?.afterID !== undefined && index === -1) return SubagentCompletion.NO_TEXT
-              const finals: SessionMessage.Info[] = []
+              if (cursor?.afterID !== undefined && index === -1) return Effect.succeed(SubagentCompletion.NO_TEXT)
+              const finals: SessionMessage.Assistant[] = []
               let last: SessionMessage.Info | undefined
               for (const message of messages.slice(index + 1)) {
                 if (message.type === "assistant") {
@@ -182,7 +182,7 @@ export const Plugin = {
               }
               if (last?.type === "assistant" && last.time.completed !== undefined && last.error === undefined)
                 finals.push(last)
-              return SubagentCompletion.texts(finals)
+              return SubagentCompletion.joinTexts(sessionID, finals, sessions.messages)
             }),
           )
 
@@ -563,7 +563,7 @@ export const Plugin = {
             if (last?.error !== undefined) return yield* failedTurn(last.error)
             if (Result.isFailure(resumed)) return yield* Effect.fail(resumed.failure)
             if (background !== undefined) return yield* Effect.fail(background)
-            if (output === undefined) return SubagentCompletion.text(last)
+            if (output === undefined) return yield* SubagentCompletion.text(childID, last, sessions.messages)
             const recorded = yield* recordedOutput(childID, output)
             if (recorded !== undefined) return recorded.value
             // One reminder per attempt: a model that answered in text usually calls the tool when told. A resumed wait
@@ -677,7 +677,9 @@ export const Plugin = {
             })
 
           // Runs one turn until idle, admitting the prompt with resume: false so execution runs through sessions.resume.
-          const drainTurn = (text: string): Effect.Effect<SessionMessage.Info | undefined, CodeModeAgents.CallError> =>
+          const drainTurn = (
+            text: string,
+          ): Effect.Effect<SessionMessage.Assistant | undefined, CodeModeAgents.CallError> =>
             Effect.gen(function* () {
               const before = yield* lastAssistant(child.id)
               yield* sessions.prompt({ sessionID: child.id, text, resume: false })
@@ -735,7 +737,9 @@ export const Plugin = {
                       afterID: askAfterID,
                     })
                   }
-                  return last === undefined || last.id === askAfterID ? "" : SubagentCompletion.text(last)
+                  return last === undefined || last.id === askAfterID
+                    ? ""
+                    : yield* SubagentCompletion.text(child.id, last, sessions.messages)
                 }
                 if (isClosing()) return yield* fail(`Worker ${child.id} is closed.`)
                 yield* setMarker(output)
@@ -833,6 +837,7 @@ export const Plugin = {
       const selected = yield* context.resolveModel(model === undefined ? parent : { ...parent, model }, {
         kind: "generate",
         agent,
+        nativeOnly: true,
       })
       const output = input.output
       const run = Effect.fnUntraced(function* (prompt: string) {

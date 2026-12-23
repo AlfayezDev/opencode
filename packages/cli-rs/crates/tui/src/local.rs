@@ -109,7 +109,7 @@ struct State {
     ready: bool,
     agent: Option<String>,
     agent_drafts: HashMap<String, Option<String>>,
-    new_session: HashMap<String, Model>,
+    new_session: HashMap<String, Selection>,
     selections: HashMap<String, HashMap<String, Selection>>,
     /// Per session: the agent and selection key a submit committed, until the session reports them
     /// (`pendingSelectionCommits`).
@@ -575,34 +575,81 @@ impl Local {
         Some(Selection { model: Model::new(&choice.provider_id, &choice.model_id), variant: choice.variant })
     }
 
-    fn fallback(&self) -> Option<Model> {
-        if let Some(startup) = self.startup_model.borrow().clone().filter(|model| self.is_valid(model)) {
-            return Some(startup);
+    fn resolve_selectable(&self, model: &Model, variant: Option<String>) -> Option<Selection> {
+        if self.is_valid(model) {
+            let variant = model_pref::normalize_variant(variant.as_deref()).map(str::to_owned);
+            let valid_variant = variant
+                .filter(|v| self.model_info(model).is_some_and(|info| info.variants.iter().any(|item| item.id == *v)));
+            return Some(Selection { model: model.clone(), variant: valid_variant });
         }
-        if let Some(configured) = self.configured().filter(|c| self.is_valid(&c.model)) {
-            return Some(configured.model);
-        }
-        let recent = self.state.borrow().preference.recent.clone();
-        if let Some(model) = recent.into_iter().find(|item| self.is_valid(item)) {
-            return Some(model);
-        }
-        self.models(|models| models.first().map(|first| Model::new(&first.provider_id.0, &first.id)))
+        self.catalog(|data| {
+            let data = data?;
+            let models = data.model.as_deref()?;
+            let providers = data.provider.as_deref().unwrap_or_default();
+            let (info, effort) = crate::prompt::metadata::resolve_legacy_antigravity(
+                models,
+                providers,
+                &model.provider_id,
+                &model.model_id,
+            )?;
+            Some(Selection { model: Model::new(&info.provider_id.0, &info.id), variant: Some(effort.to_owned()) })
+        })
     }
 
-    fn new_session_model(&self) -> Option<Model> {
+    fn fallback(&self) -> Option<Selection> {
+        if let Some(startup) = self.startup_model.borrow().clone()
+            && let Some(resolved) = self.resolve_selectable(&startup, None)
+        {
+            return Some(resolved);
+        }
+        if let Some(configured) = self.configured()
+            && let Some(resolved) = self.resolve_selectable(&configured.model, None)
+        {
+            return Some(resolved);
+        }
+        let recent = self.state.borrow().preference.recent.clone();
+        for item in recent {
+            if let Some(resolved) = self.resolve_selectable(&item, None) {
+                return Some(resolved);
+            }
+        }
+        self.models(|models| {
+            models.first().map(|first| Selection { model: Model::new(&first.provider_id.0, &first.id), variant: None })
+        })
+    }
+
+    fn new_session_selection(&self) -> Option<Selection> {
         let agent = self.agent();
         let chosen = agent
             .as_ref()
             .and_then(|agent| self.state.borrow().new_session.get(&self.location_agent_key(&agent.id.0)).cloned());
+        if let Some(chosen) = chosen
+            && let Some(resolved) = self.resolve_selectable(&chosen.model, chosen.variant)
+        {
+            return Some(resolved);
+        }
+        if let Some(startup) = self.startup_model.borrow().clone()
+            && let Some(resolved) = self.resolve_selectable(&startup, None)
+        {
+            return Some(resolved);
+        }
         let configured = agent
             .as_ref()
             .and_then(|agent| agent.model.as_ref())
             .map(|model| Model::new(&model.provider_id.0, &model.id));
-        [chosen, configured]
-            .into_iter()
-            .flatten()
-            .find(|model| self.is_valid(model))
-            .or_else(|| self.fallback().filter(|model| self.is_valid(model)))
+        if let Some(configured) = configured
+            && let Some(resolved) = self.resolve_selectable(&configured, None)
+        {
+            return Some(resolved);
+        }
+        self.fallback()
+    }
+
+    fn finish_new_session(&self, selected: Selection) -> Selection {
+        if selected.variant.is_some() {
+            return selected;
+        }
+        self.preferred(&selected.model)
     }
 
     fn preferred(&self, model: &Model) -> Selection {
@@ -646,17 +693,36 @@ impl Local {
         });
         if let Some(selected) = selected {
             let info = self.model_info(&selected.model);
+            if info.is_none()
+                && let Some(resolved) = self.catalog(|data| {
+                    let data = data?;
+                    let models = data.model.as_deref()?;
+                    let providers = data.provider.as_deref().unwrap_or_default();
+                    let (info, variant) = crate::prompt::metadata::resolve_legacy_antigravity(
+                        models,
+                        providers,
+                        &selected.model.provider_id,
+                        &selected.model.model_id,
+                    )?;
+                    Some(Selection {
+                        model: Model::new(&info.provider_id.0, &info.id),
+                        variant: Some(variant.to_owned()),
+                    })
+                })
+            {
+                return Some(resolved);
+            }
             let keep =
                 info.is_none_or(|info| info.variants.iter().any(|item| Some(&item.id) == selected.variant.as_ref()));
             return Some(Selection { variant: selected.variant.filter(|_| keep), ..selected });
         }
-        self.new_session_model().map(|model| self.preferred(&model))
+        self.new_session_selection().map(|selected| self.finish_new_session(selected))
     }
 
     pub fn selection(&self) -> Option<Selection> {
         match self.route() {
             Some(routed) => self.session_selection(&routed),
-            None => self.new_session_model().map(|model| self.preferred(&model)),
+            None => self.new_session_selection().map(|selected| self.finish_new_session(selected)),
         }
     }
 
@@ -694,18 +760,26 @@ impl Local {
     }
 
     fn select_model(&self, model: &Model) -> bool {
+        self.select_selection(&Selection { model: model.clone(), variant: None })
+    }
+
+    fn select_selection(&self, selected: &Selection) -> bool {
         if let Some(routed) = self.route() {
             let current = self.session_selection(&routed);
-            let selection = match current {
-                Some(current) if current.model == *model => current,
-                _ => self.preferred(model),
+            let selection = if selected.variant.is_some() {
+                selected.clone()
+            } else {
+                match current {
+                    Some(current) if current.model == selected.model => current,
+                    _ => self.preferred(&selected.model),
+                }
             };
             self.set_session_draft(&routed, selection);
             return true;
         }
         let Some(agent) = self.agent() else { return false };
         let key = self.location_agent_key(&agent.id.0);
-        self.state.borrow_mut().new_session.insert(key, model.clone());
+        self.state.borrow_mut().new_session.insert(key, selected.clone());
         true
     }
 
@@ -785,19 +859,22 @@ impl Local {
     }
 
     pub fn set(&self, model: &Model, recent: bool) {
-        if !self.is_valid(model) || !self.select_model(model) {
+        let Some(resolved) = self.resolve_selectable(model, None) else {
+            return;
+        };
+        if !self.select_selection(&resolved) {
             return;
         }
         if recent {
-            self.add_recent(model);
+            self.add_recent(&resolved.model);
         }
         self.notify();
     }
 
     /// Adds `model` to the recent models when it is listed, without selecting it.
     pub(crate) fn add_recent_valid(&self, model: &Model) {
-        if self.is_valid(model) {
-            self.add_recent(model);
+        if let Some(resolved) = self.resolve_selectable(model, None) {
+            self.add_recent(&resolved.model);
             self.notify();
         }
     }
@@ -893,11 +970,12 @@ impl Local {
 
     pub fn set_variant(&self, value: Option<&str>) {
         let Some(current) = self.selection() else { return };
+        let next = model_pref::normalize_variant(value).map(str::to_owned);
         if let Some(routed) = self.route() {
-            self.set_session_draft(
-                &routed,
-                Selection { variant: model_pref::normalize_variant(value).map(str::to_owned), ..current.clone() },
-            );
+            self.set_session_draft(&routed, Selection { variant: next, ..current.clone() });
+        } else if let Some(agent) = self.agent() {
+            let key = self.location_agent_key(&agent.id.0);
+            self.state.borrow_mut().new_session.insert(key, Selection { variant: next, ..current.clone() });
         }
         let model = current.model;
         self.state.borrow_mut().preference.variant.insert(model.key(), value.unwrap_or("default").to_owned());

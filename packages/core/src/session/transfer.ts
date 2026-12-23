@@ -19,6 +19,7 @@ import { upsertProject } from "../project/sql.js"
 import { AbsolutePath, RelativePath } from "../schema.js"
 import { Session } from "../session.js"
 import { Slug } from "../util/slug.js"
+import { backendOf, withoutExternalMetadata } from "./acp/mapping.js"
 import { SessionBlob } from "./blob.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
@@ -82,8 +83,7 @@ const layer = Layer.effect(
         if (recorded) return yield* new ImportConflictError({ sessionID })
         const settled = input.data.messages.filter(isSettled)
         const messageIDs = settled.map((message) => message.id)
-        if (new Set(messageIDs).size !== messageIDs.length)
-          return yield* new MessageConflictError({ sessionID })
+        if (new Set(messageIDs).size !== messageIDs.length) return yield* new MessageConflictError({ sessionID })
         for (const batch of batches(messageIDs)) {
           const taken = yield* db
             .select({ id: SessionMessageTable.id })
@@ -139,7 +139,7 @@ const layer = Layer.effect(
               title: input.data.info.title,
               agent: input.data.info.agent,
               model: input.data.info.model,
-              metadata: input.data.info.metadata,
+              metadata: withoutExternalMetadata(input.data.info.metadata),
               permissions: input.data.info.permissions,
             },
             {
@@ -232,7 +232,9 @@ function isSettled(message: SessionMessage.Info) {
 }
 
 function batches<T>(items: T[]) {
-  return Array.from({ length: Math.ceil(items.length / 500) }, (_, index) => items.slice(index * 500, (index + 1) * 500))
+  return Array.from({ length: Math.ceil(items.length / 500) }, (_, index) =>
+    items.slice(index * 500, (index + 1) * 500),
+  )
 }
 
 function redact(kind: string, id: string, value: string) {
@@ -327,10 +329,12 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
         ? { ...message.output, output: redact("shell-output", message.id, message.output.output) }
         : undefined,
     }
-  if (message.type === "assistant")
+  if (message.type === "assistant") {
+    const backend = backendOf(message)
     return {
       ...message,
       metadata: meta,
+      native: backend ? { acpBackend: backend } : message.native?.acp === undefined ? message.native : undefined,
       content: message.content.map((content) => {
         if (content.type === "text")
           return {
@@ -351,6 +355,7 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
         }
       }),
     }
+  }
   if (message.type === "compaction") {
     if (message.status === "failed")
       return {

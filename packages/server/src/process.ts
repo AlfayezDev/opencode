@@ -4,6 +4,7 @@ import { NodeHttpServer } from "@effect/platform-node"
 import { NodeHttpCompression, NodeStream } from "@effect/platform-node-shared"
 import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
@@ -61,7 +62,10 @@ function acceptsExplicitGzip(header: string | undefined) {
   if (header === undefined) return false
   let quality: number | undefined
   for (const part of header.split(",")) {
-    const member = part.trim().toLowerCase().replace(/[ \t]*;[ \t]*/g, ";")
+    const member = part
+      .trim()
+      .toLowerCase()
+      .replace(/[ \t]*;[ \t]*/g, ";")
     if (member === "") continue
     const match = acceptEncodingMember.exec(member)
     if (match === null) return false
@@ -178,8 +182,10 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
 
   const parentScope = yield* Scope.Scope
   const applicationScope = yield* Scope.fork(parentScope)
+  let beginExecutionShutdown: Effect.Effect<void> = Effect.void
   yield* Effect.addFinalizer(() =>
-    status.beginStopping.pipe(
+    beginExecutionShutdown.pipe(
+      Effect.andThen(status.beginStopping),
       Effect.andThen(Ref.set(application, Option.none())),
       Effect.andThen(Effect.sync(() => bound.server.closeAllConnections())),
     ),
@@ -198,6 +204,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
+    beginExecutionShutdown = Context.get(context, SessionExecution.Service).beginShutdown ?? Effect.void
     if (lifecycle) {
       yield* installRestartContinuity(context).pipe(Effect.provideService(Scope.Scope, applicationScope))
     }
@@ -303,9 +310,7 @@ function dispatch(
     const ticket =
       url !== undefined &&
       ((request.method === "GET" &&
-        (hasPtyConnectTicketURL(url) ||
-          hasPersistentPtyConnectTicketURL(url) ||
-          hasMcpClientTicketURL(url))) ||
+        (hasPtyConnectTicketURL(url) || hasPersistentPtyConnectTicketURL(url) || hasMcpClientTicketURL(url))) ||
         ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)))
     if (
       !(url !== undefined && isPairingConnectURL(url)) &&

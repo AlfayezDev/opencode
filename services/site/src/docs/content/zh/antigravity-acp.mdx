@@ -1,0 +1,302 @@
+---
+title: "Antigravity ACP"
+description: "在 OpenCode 中构建、配置并使用 Antigravity ACP 提供商与分支特性。"
+noindex: true
+---
+
+本分支（`acp-full-support`）在 OpenCode 的基础上扩展了本地 Google Antigravity ACP 提供商、HTTP MCP 工具桥接、多账号 profile 管理、外部 ACP 会话发现以及受信任的本地 ACP 提供商配置。
+
+官方安装脚本与软件包（`opencode.ai/v2/install`、`@opencode/cli` 和 `anomalyco/tap/opencode-v2`）提供的是上游 OpenCode，不包含这些分支特性。请从本分支构建并安装后再使用。
+
+## 从源码构建并安装
+
+构建前请先安装 `git`、与根目录 `package.json` 中 `packageManager` 版本匹配的 `bun`，以及 `agy` CLI。
+
+```bash
+git clone --branch acp-full-support https://github.com/40960/opencode.git
+cd opencode
+bun install
+```
+
+在 `packages/cli` 目录中构建当前平台的 CLI 二进制文件。
+
+```bash
+cd packages/cli
+BASE_VER=$(bun -e 'console.log(require("./package.json").version)')
+SHA=$(git rev-parse --short=10 HEAD)
+STAMP=$(date -u +%Y%m%d%H%M)
+
+OPENCODE_CHANNEL=dev \
+OPENCODE_VERSION="${BASE_VER}+acp.full.support.${SHA}.${STAMP}" \
+  bun run script/build.ts --single --skip-web-ui
+```
+
+验证 `packages/cli/dist/cli-<os>-<arch>/bin/opencode` 下生成的二进制文件，并通过原子替换安装，避免损坏正在运行的服务（Linux / macOS 示例）。
+
+```bash
+BUILT_BIN="$(ls ./dist/cli-*/bin/opencode | head -n 1)"
+"$BUILT_BIN" --version
+
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+mkdir -p "$(dirname "$TARGET_BIN")"
+install -m 755 "$BUILT_BIN" "${TARGET_BIN}.new"
+mv "${TARGET_BIN}.new" "$TARGET_BIN"
+```
+
+由于该路径位于默认 `PATH` 之外，本文后续命令（包括 `serve`、`auth` 等）均通过 `"$TARGET_BIN"` 调用。切换目录或打开新终端后，请重新设置 `TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"`，或将 `$(dirname "$TARGET_BIN")` 加入 `PATH`。
+
+在接入现有会话或 OpenChamber 时，以下两个构建变量尤为关键。
+
+| 变量 | 值 | 原因 |
+| --- | --- | --- |
+| `OPENCODE_CHANNEL` | `dev` | 打开主数据库 `opencode.db` 而非空白渠道数据库，保留开发渠道特性开关默认值，且不需要发布说明文件。 |
+| `OPENCODE_VERSION` | `<base>+acp.full.support.<sha>.<stamp>` | 生成 `>= 2.2.4` 的有效 semver 版本号，避免生成会被 OpenChamber 启动时拒绝的 `0.0.0-...`。 |
+
+除非确认服务进程的 `PATH` 中始终存在 `rg`，否则不要传入 `--skip-ripgrep`。在同一台机器上后续重新构建时，可以加上 `--skip-install` 以加快构建速度。
+
+## 服务端 PATH 要求
+
+OpenCode 通过服务端进程的 `PATH` 启动 `agy acp`，不会读取或复制 Google OAuth 令牌。交互式 shell 通常会添加 `~/.local/bin` 或自定义目录，但后台服务（`systemd --user`、`launchd` 或 OpenChamber 守护进程）往往不会继承这些路径。
+
+在交互式 shell 中确认 `agy` 的位置与登录状态。
+
+```bash
+which agy
+agy login --status
+```
+
+请确保运行 `opencode` 或 `openchamber` 的进程 `PATH` 中包含 `agy` 所在目录。如果服务端 `PATH` 中找不到 `agy`，`antigravity` 提供商仍会注册但模型列表为空，并记录警告提示检查 `agy` 与 `agy login`。
+
+## 启用功能与特性开关
+
+标准特性开关在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭。
+
+| 开关 | 默认值（dev / release） | 作用范围 |
+| --- | --- | --- |
+| `antigravity` | 开 / 关 | 注册 Google Antigravity ACP 提供商与模型目录。 |
+| `acp_external_sessions` | 开 / 关 | 允许在 API 和 TUI 中发现并按需接入外部 ACP 会话。 |
+| `acp_generate_text` | 跟随 `antigravity` | 将显式指定 Antigravity 模型的共享 `Generate.text` 请求（包括 `POST /api/experimental/generate/text` 与插件 `generate.text`）路由至 ACP。不控制会话标题生成。 |
+| `acp_mid_turn_steer` | 开 / 关 | 在符合条件的 Antigravity 轮次运行期间，将 `delivery: "steer"` 用户提示转发到正在运行的对端会话。 |
+| `acp_tool_batch_split` | 开 / 关 | 当已完成的工具批之后出现可见的非空白助手文本时，在工具批边界拆分 ACP 助手消息。 |
+
+可以在服务端的 `opencode.json` 的 `experimental` 中启用或关闭服务端开关，也可以通过服务端进程的 `OPENCODE_FLAGS` 覆盖。
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "experimental": {
+    "antigravity": true,
+    "acp_external_sessions": true,
+    "acp_generate_text": true,
+    "acp_mid_turn_steer": true,
+    "acp_tool_batch_split": true
+  }
+}
+```
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=antigravity,acp_external_sessions "$TARGET_BIN" serve
+```
+
+在正式发布构建中，TUI 会独立读取自身的 CLI 配置（`~/.config/opencode/cli.json`）与进程环境变量，而不是服务端的 `opencode.json`。若要在发布构建中同时启用外部 ACP 会话的 API 与 TUI 入口，需在服务端启用 `acp_external_sessions` 的同时，也在 `~/.config/opencode/cli.json` 中开启（或在启动 TUI 时传入 `OPENCODE_FLAGS`）：
+
+```json title="cli.json"
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "experimental": {
+    "acp_external_sessions": true
+  }
+}
+```
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=acp_external_sessions "$TARGET_BIN"
+```
+
+在 `OPENCODE_FLAGS` 中使用 `-<flag>`（例如 `OPENCODE_FLAGS=-acp_generate_text`）或在 `experimental` 中设为 `false` 即可关闭对应开关。
+
+## 账号、登录与切换
+
+OpenCode 从不存储 Google OAuth 令牌。认证、令牌刷新、配额与执行均由 `agy` 自身负责。目前支持三种账号方式。
+
+### 默认 HOME 登录
+
+在默认 `HOME` 目录中直接使用 `agy` 登录。
+
+```bash
+agy login
+agy login --status
+```
+
+在 OpenCode 中未选择特定 Antigravity 凭据时，提供商默认使用当前用户的 `HOME`。
+
+### 应用内托管登录
+
+在 `/connect` 中选择 **Google Antigravity**，然后选择 **Sign in with Google Antigravity (agy login)**（`antigravity-login`）。
+
+1. OpenCode 会在 `<dataDir>/antigravity-profiles/profile_<uuid>` 下创建权限为 `0700` 的隔离目录。
+2. OpenCode 将 `HOME`（Windows 上同时设置 `USERPROFILE`）重定向到该目录并设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，然后运行 `agy login --no-browser` 并展示登录 URL。
+3. 在浏览器完成登录后粘贴授权码或完整回调 URL。OpenCode 会通过 `agy login --status` 校验登录状态，并仅保存 profile 目录路径与可选邮箱标签。
+
+撤销托管凭据时，会一并删除其在 `antigravity-profiles/` 下对应的托管目录。
+
+### 外部 profile 目录
+
+你也可以自行在独立目录中完成登录，保持默认 `HOME` 不受影响。请设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，使 `agy` 将凭据保存在 profile 目录内而不是写入系统密钥环。
+
+```bash
+HOME="$HOME/.antigravity-profiles/work" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login
+```
+
+在 Windows 命令提示符中，为登录命令设置 `USERPROFILE` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`。
+
+```cmd
+set "USERPROFILE=C:\Users\you\.antigravity-profiles\work" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login
+```
+
+随后在 `/connect` 中选择 **Existing Antigravity profile directory**（`antigravity-profile`）并填写该路径（留空则绑定默认 `HOME`）。撤销外部 profile 凭据不会删除你的本地目录。
+
+### 切换账号与会话行为
+
+在 `/connect` 中切换当前启用的 Antigravity 账号后，OpenCode 会重新触发一次模型目录发现。如果本地已有缓存目录且 `agy` 位于 `PATH` 中，短暂刷新失败时会保留缓存模型，并通过 `agy login --status` 更新连接状态。
+
+切换账号对普通会话和外部接入会话的影响不同。
+
+- **普通 OpenCode 会话**会在 ACP 检查点中记录 `accountKey`。切换账号后，旧检查点不再复用，OpenCode 会基于受限的 OpenCode 历史记录在新账号下干净地重建 ACP 会话。
+- **外部接入的 ACP 会话**（`acp_external_sessions`）严格绑定原始的 `backendID`、`cwd`、`workspaceID` 与 `accountKey`。切换账号后恢复会按 fail-closed 原则失败，不会静默创建替代会话。
+
+## 连接 OpenChamber
+
+接入 OpenChamber 的方式取决于它是由 OpenChamber 托管启动 OpenCode，还是连接到外部已运行的独立后端。
+
+- **托管启动：** OpenChamber 的 CLI 预检早于 `~/.config/openchamber/settings.json` 读取。启动 `openchamber serve`（或配置服务环境）时须通过 `OPENCODE_BINARY` 指向 `"$TARGET_BIN"`；若 `~/.config/openchamber/settings.json` 中已有 `opencodeBinary` 配置，须同步保持一致，并在该环境中提供 `OPENCODE_FLAGS` 与包含 `agy` 的 `PATH`。
+- **独立 / 已有后端：** 即使使用独立后端模式，`openchamber serve` 仍会执行本地启动预检：若存在可用的内置后端可由其满足，否则须通过 `PATH` 或 `OPENCODE_BINARY` 提供可执行的 `opencode`。要确保 OpenChamber 只连接独立服务而不自行拉起进程，必须**同时**设置 `OPENCODE_SKIP_START=true` 和带明确端口的 `OPENCODE_HOST`（例如 `http://127.0.0.1:4096`；本地后端也可使用 `OPENCODE_PORT=4096`）。单设 `OPENCODE_SKIP_START=true` 不够，且分支二进制文件（`"$TARGET_BIN"`）、`OPENCODE_FLAGS` 与包含 `agy` 的 `PATH` 均须配置在独立 OpenCode 后端进程本身。
+
+在托管模式下直接启动 `openchamber serve`：
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_BINARY="$TARGET_BIN" OPENCODE_FLAGS=antigravity openchamber serve
+```
+
+或先启动独立 OpenCode 后端，再让 OpenChamber 连接到该服务：
+
+```bash
+# 终端 1：启动独立分支后端（并确保 PATH 包含 agy）
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=antigravity "$TARGET_BIN" serve --hostname 127.0.0.1 --port 4096
+
+# 终端 2：连接独立后端（本地启动预检可由可用内置后端满足，否则需 PATH 或 OPENCODE_BINARY）
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_BINARY="$TARGET_BIN" \
+OPENCODE_SKIP_START=true \
+OPENCODE_HOST=http://127.0.0.1:4096 \
+  openchamber serve
+```
+
+在 Linux 的 `systemd --user` 托管环境中，可以添加 drop-in 配置，例如 `~/.config/systemd/user/openchamber.service.d/40-opencode-acp.conf`。
+
+```ini
+[Service]
+Environment=OPENCODE_BINARY=/home/<user>/.local/opt/opencode-acp/bin/opencode
+Environment=OPENCODE_FLAGS=antigravity
+Environment=PATH=/home/<user>/.local/bin:/home/<user>/.opencode/bin:/home/<user>/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+```
+
+重载并重启服务，然后按 OpenChamber 实际监听的地址与端口请求 `/health`（若非默认端口请替换 `127.0.0.1:3000`），核对 `openCodeRunning`、`isOpenCodeReady` 与 `lastOpenCodeError`，并在托管模式下确认 `opencodeBinaryResolved` 指向 `"$TARGET_BIN"`。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart openchamber.service
+curl -sS -m 5 http://127.0.0.1:3000/health
+```
+
+注意：`opencodeBinaryResolved` 仅反映 OpenChamber 解析到的本地二进制路径，不能证明通过 `OPENCODE_SKIP_START=true` 配合 `OPENCODE_HOST` 或 `OPENCODE_PORT` 连接的外部独立后端的实际进程身份或 flags。
+
+在 macOS（`launchd` 或 `openchamber serve`）上，请在服务环境中导出 `OPENCODE_BINARY`、`OPENCODE_FLAGS` 以及包含 `agy` 的 `PATH`（若以 `OPENCODE_SKIP_START=true` 配合 `OPENCODE_HOST` / `OPENCODE_PORT` 连接独立后端，则直接在外部后端配置），重启后按实际监听地址与端口核对 `/health`。
+
+## 常用功能
+
+### 模型目录与变体
+
+OpenCode 会将 `agy` 发布的旧版推理强度组合（`-low`、`-medium`、`-high`、`-xhigh`）归组为单个目录模型及可选变体，默认优先选择 `high`。原有的精确旧版模型 ID 仍可直接用于调度。
+
+### OpenCode 工具桥接
+
+当 `agy` 声明支持 HTTP MCP 时，OpenCode 会为每个会话附加一个带独立 bearer 令牌的回环 HTTP MCP 桥接服务。
+
+- 在通过会话权限过滤时，`shell` 直接对外提供并支持 `background` 与 `timeout`，后台命令结束后会自动回传结果并唤醒会话。
+- 在未达到 `experimental.subagent_depth`（默认 `1`）时，直接对外提供 `subagent`，用于启动完整的 OpenCode 子会话。
+- 当 `question` 可用时直接对外提供，使交互式客户端能够渲染结构化提问表单。
+- 符合条件的 MCP 与插件工具在 Code Mode 启用时通过 `execute` 调用，若 `execute` 被拒绝则直接对外提供。
+
+### Plan 模式与压缩
+
+当 `agy` 同时提供 `plan` 和 `default` 模式时，OpenCode 会为 Plan agent 以及只读权限策略选择 `plan`，其他情况选择 `default`。手动 `/compact` 与自动轮次边界压缩均直接在所选模型上通过 Antigravity 完成，无需切换提供商。
+
+### 自定义本地 ACP 提供商
+
+受信任的本地用户和项目配置文件（不包括远程集成与 well-known 文档）可以通过 `providers.<id>.acp` 注册额外的本地 ACP agent。
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "my-acp": {
+      "name": "My ACP Agent",
+      "acp": {
+        "command": ["my-acp-agent", "--stdio"],
+        "env": {
+          "MY_AGENT_MODE": "strict"
+        }
+      }
+    }
+  }
+}
+```
+
+配置驱动的 ACP 提供商在未列出 `models` 时会自动生成 `default` 模型，在公开的 `/api/provider` 响应中隐藏 `command` 与 `env`，采用 fail-closed 权限映射（`unmappedTools`），并拒绝与内置 ACP 后端 ID 冲突的配置。请将项目内的 `opencode.json` 视为可执行代码，打开不受信任的仓库前务必先审查。
+
+<a id="opt-in-mid-turn-steering" aria-hidden="true" />
+
+### 轮次中引导
+
+`acp_mid_turn_steer`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_mid_turn_steer` 或 `OPENCODE_FLAGS` 覆盖）可在 Antigravity 轮次运行期间将 `delivery: "steer"` 提示转发到当前对端而无需取消正在运行的工具。通过配置关闭 `acp_mid_turn_steer` 仅从后续轮次生效，不会关闭已在运行中的当前轮。本轮转发要求对端声明 `_meta.antigravity.midTurnSteer: true`，或为 `Antigravity ACP Server` `>= 1.5.29`（且未显式设置 `_meta.antigravity.midTurnSteer: false`），同时账号、模型、agent、工作目录和权限策略均未发生变化，且尚未达到压缩阈值。当权限答复正在等待写入传输通道时，引导提示仅暂缓而不会立即推迟到下一轮；权限答复写完后，只要同一轮次仍活跃且上述其他条件满足，仍会在本轮转发。若上述资格条件不满足（或出队前该轮次已结束），仍在收件箱中的输入会保留为待处理状态，在正常轮次边界投递，不会中断正在执行的工具。相反，已出队并等待写入通道的输入若遇到拒绝、终局失败或用户 Stop，会被记为未发送并清除待投递记录；仅服务端关闭会保留待发送记录供重启恢复。
+
+### 工具批边界消息拆分
+
+`acp_tool_batch_split`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_tool_batch_split` 或 `OPENCODE_FLAGS` 覆盖）会在较长的 ACP 轮次中，当一批已完成的工具调用之后出现可见的非空白助手文本时，有条件地拆分为连续的助手消息。为保证快照与文件归属一致，若当前分段已有起始快照但边界快照采集失败，或采集边界快照期间到达了新工具帧，OpenCode 会保护性不拆分。拆分后的同 RPC 续传仍可复用检查点；当本地记录与对端上下文无法可靠重新对齐时（例如收到上一 RPC 已关闭分段的迟到帧，或拆分后的插话已写出但未能形成独立分段），会放弃复用检查点。
+
+### 提示诊断日志
+
+使用 `OPENCODE_ACP_TRACE=1` 启动服务端，并在常规 info 级别日志中检索 `ACP prompt trace`，按 `sessionID` 和 `assistantMessageID` 关联 `prompt.assembled`、`prompt.written`、`peer.update`、`peer.permission` 与 `peer.response` 事件。诊断日志不包含消息正文、文件路径、工具参数、远端会话 ID 或凭据。
+
+## 限制与实测边界
+
+- **正式发布构建默认关闭特性开关。** 请使用 `OPENCODE_CHANNEL=dev` 构建，或在发布构建中显式启用 `antigravity`、`acp_external_sessions`、`acp_mid_turn_steer` 与 `acp_tool_batch_split`。
+- **内置文件工具仍在外部 harness 中执行。** `agy` 使用自身工具执行文件读写、编辑、搜索与网络请求。OpenCode 会按自身策略评估收到的 ACP 权限请求，但 `agy` 未向客户端请求权限而直接执行的操作仍受 `agy` 自身设置约束。
+- **ACP v1 不支持 `ask_question`。** OpenCode 尚未声明 ACP elicitation 能力，会通过运行时指令要求 agent 在桥接 `question` 可用时调用该工具，否则退回纯文本提问。
+- **存在两类 subagent 路径。** OpenCode 桥接的 `subagent` 会创建可见、可中止、可恢复的 OpenCode 子会话并在完成后唤醒父会话；Antigravity 内置的 `invoke_subagent` 不发起权限请求、不通过 ACP v1 流式回传子会话活动，且无法由 OpenCode 停止或恢复。
+- **上下文窗口上限与配置覆盖。** `agy acp` 在 `usage_update.size` 中上报底层模型的物理窗口。OpenCode 在插件存储中保留原始观测值，并将对外发布的 `limit.context` 限制在已知的压缩有效上限内（Gemini 4 与 Orchestrator 模型为 512K，Claude 5.5 为 840K）。在 `opencode.json` 中显式配置的 `providers.antigravity.models.<id>.limit.context` 会优先覆盖发现值与上限值。如果在 `providers.antigravity` 上设置非空 `package`，它会转为普通 API 提供商并移除已发现的 ACP 模型。
+- **Profile 隔离仅覆盖登录状态。** 托管与外部 profile 仅对 `agy` 重定向 `HOME`（Windows 上同时重定向 `USERPROFILE`）并设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，不影响宿主工具。在隔离 profile 启动 `agy` 前，OpenCode 会以 fail-closed 方式幂等迁移旧版 unified-session 标记，拒绝无效、符号链接或残留 plain token 歧义状态，并仅在该旧 profile 迁移分支中检查 unified token 可读性（而非每次启动的通用可读性保证）。子进程仍继承服务端的操作系统用户与环境变量；如存在互不信任的 profile，请使用独立的操作系统用户或容器。
+- **无状态文本生成的隔离与续期实测边界。** 标题生成与共享 `Generate.text` 会在临时 `HOME` 中以严格设置（`agentMode: ""`、`toolPermission: "strict"`、`--sandbox`、不附加宿主 MCP 服务器）启动 `agy`，并仅链接 `.gemini/antigravity-cli` 以确保同级锁文件与原子凭据重命名指向同一目标。这会刻意共享 `agy` 应用状态（缓存、数据库、崩溃报告），并非操作系统级沙箱。自动化验证覆盖了 Core 锁与原子替换测试，以及 Linux 上 `agy` 1.5.30 的离线追踪（使用模拟登录与模拟 bus 发送 `initialize` 和 `session/new`）；**未**验证真实 OAuth 令牌续期、`agy` 内部锁实现、系统密钥环认证、登录后钩子、Windows 或 macOS。
+
+完整的协议与架构说明请参阅 [antigravity-acp-provider.md](https://github.com/40960/opencode/blob/acp-full-support/specs/v2/antigravity-acp-provider.md)。
+
+## 上游正式发布跟进计划
+
+本分支在 `acp-full-support` 上持续跟进 `anomalyco/opencode` 的正式发布版本，包含次版本与小补丁发布（例如 `v2.5.x`）。
+
+- 每次跟进上游新发布标签时，将标签合并至 `acp-full-support`，执行 `bun install --frozen-lockfile`，并验证相关包的类型检查与 ACP 测试套件。
+- 面向官方上游的 PR 分支与发布合并保持分离，避免将版本提交和锁文件变动带入上游 PR。
+
+## 参与贡献
+
+欢迎在 `acp-full-support` 上为本分支特有的 ACP 功能、缺陷修复与文档提交贡献。
+
+- 面向本分支特性的 PR 请提交至 [40960/opencode](https://github.com/40960/opencode) 的 `acp-full-support` 分支。
+- 与本分支无关的通用 OpenCode 缺陷或需求请直接反馈至上游 [anomalyco/opencode](https://github.com/anomalyco/opencode)。
+- 请遵守 [AGENTS.md](https://github.com/40960/opencode/blob/acp-full-support/AGENTS.md) 与 [CONTRIBUTING.md](https://github.com/40960/opencode/blob/acp-full-support/CONTRIBUTING.md) 中的代码风格与提交规范，使用常规提交标题（`type(scope): summary`）。
+- 提交 PR 前，请在受影响的包目录（例如 `packages/core` 或 `packages/server`）运行 `bun typecheck` 与针对性测试。

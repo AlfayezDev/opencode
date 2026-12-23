@@ -10,9 +10,15 @@ import { Effect } from "effect"
 import { Config } from "../../config.js"
 import { Model } from "../../model.js"
 import { Provider } from "../../provider.js"
+import { AcpBackend } from "../../session/acp/backend.js"
 import { Variant } from "../../variant.js"
 import { ConfigIntegration } from "../integration.js"
+import { isTrustedLocalConfig, localConfiguredAcp } from "../local-acp.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
+
+// Integration transforms run before local config. Keep their original ACP discovery for
+// a later document that switches the same provider back to ACP in this fold.
+const integrationDiscovery = new WeakMap<Provider.Info, readonly Model.Info[]>()
 
 export const Plugin = define({
   id: "opencode.config.provider",
@@ -26,9 +32,13 @@ export const Plugin = define({
     // A provider that names an identity sends that identity's token. Its sign-in is the identity's (see
     // ConfigIdentityPlugin), so it gets no key method of its own, and no entry when it has no integration of its own.
     yield* ctx.integration.transform((integrations) => {
-      for (const [id, provider] of configuredProviders(loaded.entries)) {
+      const trustedAcp = localConfiguredAcp(loaded.entries)
+      for (const [id, provider, local] of configuredProviders(loaded.entries)) {
         const integrationID = id
         if (provider.identity && !integrations.get(integrationID)) continue
+        if (local && provider.acp && provider.env === undefined) continue
+        if (!local && trustedAcp.has(id) && provider.env === undefined) continue
+        if (!local && provider.acp !== undefined && !hasNonAcpConfig(provider)) continue
         if (!integrations.get(integrationID)) {
           integrations.method.update({
             integrationID,
@@ -49,36 +59,104 @@ export const Plugin = define({
 
     const sources = {
       defaultModel: undefined as Document["info"]["model"],
+      acp: new Set<string>() as ReadonlySet<string>,
       models: new Map<
         ConfigProvider.Info,
         {
           readonly providerID: string
-          readonly models: ReadonlyMap<string, { readonly inherit: boolean; readonly base?: Model.Info }>
+          readonly protectedAcp: boolean
+          readonly itemApiPackage: string | undefined
+          readonly models: ReadonlyMap<
+            string,
+            {
+              readonly inherit: boolean
+              readonly base?: Model.Info
+              readonly acp: boolean
+              readonly existingAcpModel: boolean
+            }
+          >
         }
       >(),
     }
     yield* ctx.provider.transform((providers) => {
       const next: typeof sources.models = new Map()
+      const configured = configuredProviders(loaded.entries)
+      const trustedAcp = localConfiguredAcp(loaded.entries)
+      const builtinAcp = new Set<string>(AcpBackend.builtins.flatMap((backend) => [backend.id, backend.providerID]))
+      const antigravity = providers.get(Provider.ID.antigravity)?.provider
+      const integrationCatalog = antigravity && integrationDiscovery.get(antigravity)
+      const discovered = new Set<string>(discoveredAcpModels(providers).map((model) => model.id))
+      const protectedApiPackages = new Map<string, string>()
+      const projectCreatedModels = new Set<string>()
       const canonicals = new Map<string, string>()
-      for (const [id, item] of configuredProviders(loaded.entries)) {
+      for (const [id, item, local] of configured) {
         const providerID = id
-        const { current, source, changed } = overlayProvider(providers, providerID, item, undefined, canonicals)
+        const isAcpProvider = trustedAcp.has(providerID) || builtinAcp.has(providerID)
+        if (!local && item.acp !== undefined && !hasNonAcpConfig(item)) continue
+        if (local) protectedApiPackages.delete(providerID)
+        const protectedAcp = !local && isAcpProvider && providers.get(providerID)?.provider.package === ""
+        const explicitApiPackage = protectedAcp
+          ? item.package || (item.canonical ? providers.get(item.canonical)?.provider.package : undefined) || undefined
+          : undefined
+        if (explicitApiPackage) protectedApiPackages.set(providerID, explicitApiPackage)
+        const itemApiPackage = protectedAcp ? (explicitApiPackage ?? protectedApiPackages.get(providerID)) : undefined
+        const { current, source, changed } = overlayProvider(
+          providers,
+          providerID,
+          item,
+          undefined,
+          canonicals,
+          local,
+          protectedAcp,
+          !local && isAcpProvider,
+        )
+        if (providerID === Provider.ID.antigravity && current?.provider.package === "" && integrationCatalog) {
+          for (const model of integrationCatalog) {
+            if (current.models.has(model.id)) continue
+            providers.models.update(providerID, model.id, (draft) => Object.assign(draft, structuredClone(model)))
+            discovered.add(model.id)
+          }
+        }
         const named = item.identity
         if (named)
           providers.update(providerID, (provider) => {
             provider.experimental = { ...provider.experimental, identity: named }
           })
-        const definitions = new Map<string, { readonly inherit: boolean; readonly base?: Model.Info }>()
+        const definitions = new Map<
+          string,
+          {
+            readonly inherit: boolean
+            readonly base?: Model.Info
+            readonly acp: boolean
+            readonly existingAcpModel: boolean
+          }
+        >()
         for (const [id, config] of Object.entries(item.models ?? {})) {
+          const modelKey = JSON.stringify([providerID, id])
           const base = source?.models.get(config.modelID ?? id) ?? source?.models.get(id)
           const inherit = changed || !current?.models.has(id)
+          const acp = source?.provider.id === Provider.ID.antigravity && base !== undefined && discovered.has(base.id)
+          const existingModel = current?.models.get(id)
+          if (local) projectCreatedModels.delete(modelKey)
+          if (!local && existingModel === undefined) projectCreatedModels.add(modelKey)
+          const existingAcpModel =
+            protectedAcp && existingModel !== undefined && !projectCreatedModels.has(modelKey) && !existingModel.package
           // Bind the source at this point in the provider fold. Later source edits/removal
           // and its credential availability must not change an already-defined alias.
-          definitions.set(id, { inherit, base: base && structuredClone(base) })
+          definitions.set(id, { inherit, base: base && structuredClone(base), acp, existingAcpModel })
           if (!inherit) continue
+          if (providerID === Provider.ID.antigravity && base) {
+            if (acp) discovered.add(id)
+            else discovered.delete(id)
+          }
           providers.models.update(providerID, id, (model) => {
             if (base) Object.assign(model, structuredClone(base))
-            if (item.package !== undefined) model.package = undefined
+            applyModelPackage(model, item.package, config.package, {
+              protectedAcp,
+              existingAcpModel,
+              itemApiPackage,
+              inherit: true,
+            })
           })
         }
         // A configured provider baseURL replaces every catalog per-model endpoint, not only those of configured
@@ -89,8 +167,22 @@ export const Plugin = define({
               providers.models.update(providerID, id, (model) => {
                 delete model.settings?.baseURL
               })
-        next.set(item, { providerID, models: definitions })
+        if (
+          local &&
+          item.acp !== undefined &&
+          Object.keys(item.models ?? {}).length === 0 &&
+          !providers.get(providerID)?.models.size
+        ) {
+          providers.models.update(providerID, "default", (model) => {
+            model.name = item.name || providerID
+            model.capabilities = { tools: false, input: ["text"], output: ["text"] }
+          })
+        }
+        next.set(item, { providerID, protectedAcp, itemApiPackage, models: definitions })
       }
+      // Use the final provider route. An intermediate API override may be undone
+      // by a later document; explicit model fields still apply on either route.
+      dropAcpModelsOnApiRoute(providers, discovered)
       for (const [item, definition] of next) {
         for (const [id, config] of Object.entries(item.models ?? {})) {
           if (config.limit === undefined) continue
@@ -100,6 +192,7 @@ export const Plugin = define({
         }
       }
       sources.defaultModel = Config.latest(loaded.entries, "model")
+      sources.acp = new Set([...trustedAcp.keys(), ...builtinAcp])
       sources.models = next
     })
 
@@ -128,7 +221,12 @@ export const Plugin = define({
       for (const [item, definition] of sources.models) {
         const providerID = definition.providerID
         for (const [id, config] of Object.entries(item.models ?? {})) {
-          const source = definition.models.get(id)
+          const definitionSource = definition.models.get(id)
+          const providerPackage = models.provider.get(providerID)?.provider.package
+          const source =
+            providerID === Provider.ID.antigravity && providerPackage && definitionSource?.acp
+              ? undefined
+              : definitionSource
           const existing = models.get(providerID, id)
           const hadVariants = (existing?.variants.length ?? 0) > 0
           const key = JSON.stringify([providerID, id])
@@ -142,6 +240,13 @@ export const Plugin = define({
             id,
             config,
             inherit ? { base: source?.base, reset: resetting } : undefined,
+            definition.protectedAcp
+              ? {
+                  protectedAcp: true,
+                  existingAcpModel: definitionSource?.existingAcpModel ?? false,
+                  itemApiPackage: definition.itemApiPackage,
+                }
+              : undefined,
           )
           const repackaged =
             source?.base !== undefined &&
@@ -172,6 +277,7 @@ export const Plugin = define({
               providerInfo,
               type === "chat" ? [] : models.list(entry.providerID),
               type,
+              sources.acp.has(entry.providerID),
             ).package
           )
         }
@@ -206,7 +312,10 @@ export const Plugin = define({
 function configuredProviders(entries: readonly Entry[]) {
   return entries
     .filter((entry): entry is Document => entry.type === "document" && !(entry instanceof ConfigIntegration.Document))
-    .flatMap((file) => Object.entries(file.info.providers ?? {}))
+    .flatMap((file) => {
+      const local = isTrustedLocalConfig(file)
+      return Object.entries(file.info.providers ?? {}).map(([id, provider]) => [id, provider, local] as const)
+    })
 }
 
 /**
@@ -216,7 +325,14 @@ function configuredProviders(entries: readonly Entry[]) {
  */
 export function integrate(providers: ProviderEditor, document: ConfigIntegration.Document) {
   for (const [providerID, item] of Object.entries(document.info.providers ?? {})) {
+    const discovered = providerID === Provider.ID.antigravity ? discoveredAcpModels(providers) : []
     const { source } = overlayProvider(providers, providerID, item, document.integrationID)
+    const dropped =
+      discovered.length > 0 &&
+      dropAcpModelsOnApiRoute(
+        providers,
+        discovered.map((model) => model.id),
+      )
     // An integration lists the models it routes: each starts again from the catalog and takes the provider's
     // package and URL. Its models are complete here, so later model transforms and config apply on top.
     for (const [id, config] of Object.entries(item.models ?? {})) {
@@ -233,6 +349,7 @@ export function integrate(providers: ProviderEditor, document: ConfigIntegration
           current?.provider,
           (model.type ?? "chat") === "chat" ? [] : (current?.models.values() ?? []),
           model.type ?? "chat",
+          providerID === Provider.ID.antigravity,
         ).package
       )
     }
@@ -241,13 +358,43 @@ export function integrate(providers: ProviderEditor, document: ConfigIntegration
     }
     const configured = providers.get(providerID)
     // Bound to the connection so its providers disappear as soon as the account changes or signs out.
-    if (configured)
-      providers.add({
-        info: configured.provider,
-        models: Array.from(configured.models.values()),
-        sourceConnection: document.connection,
-      })
+    if (!configured) continue
+    providers.add({
+      info: configured.provider,
+      models: Array.from(configured.models.values()),
+      sourceConnection: document.connection,
+    })
+    const bound = dropped && providers.get(providerID)?.provider
+    if (bound) integrationDiscovery.set(bound, discovered)
   }
+}
+
+function discoveredAcpModels(providers: ProviderEditor) {
+  const antigravity = providers.get(Provider.ID.antigravity)
+  return antigravity?.provider.package === ""
+    ? Array.from(antigravity.models.values()).filter((model) => !model.package)
+    : []
+}
+
+function dropAcpModelsOnApiRoute(providers: ProviderEditor, discovered: Iterable<string>) {
+  if (!providers.get(Provider.ID.antigravity)?.provider.package) return false
+  for (const id of discovered) providers.models.remove(Provider.ID.antigravity, id)
+  return true
+}
+
+function hasNonAcpConfig(item: ConfigProvider.Info) {
+  return (
+    item.canonical !== undefined ||
+    item.env !== undefined ||
+    item.package !== undefined ||
+    item.compatibility !== undefined ||
+    item.settings !== undefined ||
+    item.headers !== undefined ||
+    item.body !== undefined ||
+    item.identity !== undefined ||
+    item.discovery !== undefined ||
+    (item.models !== undefined && Object.keys(item.models).length > 0)
+  )
 }
 
 /** Applies one configured provider, first copying its source when `canonical` points it at another provider. */
@@ -257,15 +404,26 @@ function overlayProvider(
   item: ConfigProvider.Info,
   integrationID?: ConfigIntegration.Document["integrationID"],
   canonicals?: Map<string, string>,
+  allowLocalAcp = false,
+  protectAcpRoute = false,
+  blockEmptyPackage = false,
 ) {
   const current = providers.get(providerID)
-  const source = providers.get(item.canonical ?? current?.provider.canonical ?? providerID)
-  const nextCanonical = item.canonical !== undefined ? (source?.provider.canonical ?? item.canonical) : undefined
+  const blocksCanonicalToAcp =
+    blockEmptyPackage &&
+    Boolean(current?.provider.package) &&
+    item.canonical !== undefined &&
+    !item.package &&
+    providers.get(item.canonical)?.provider.package === ""
+  const canonical = protectAcpRoute || blocksCanonicalToAcp ? undefined : item.canonical
+  const source = providers.get(canonical ?? current?.provider.canonical ?? providerID)
+  const nextCanonical = canonical !== undefined ? (source?.provider.canonical ?? canonical) : undefined
   const previousCanonical = canonicals?.get(providerID)
   const changed =
     nextCanonical !== undefined &&
-    (previousCanonical === undefined ? nextCanonical !== current?.provider.canonical : item.canonical !== previousCanonical)
+    (previousCanonical === undefined ? nextCanonical !== current?.provider.canonical : canonical !== previousCanonical)
   providers.update(providerID, (provider) => {
+    const retainedPackage = blockEmptyPackage && provider.package ? provider.package : undefined
     if (changed && source && source.provider !== provider)
       Object.assign(provider, structuredClone(source.provider), {
         id: provider.id,
@@ -274,15 +432,61 @@ function overlayProvider(
     if (integrationID) provider.integrationID = integrationID
     provider.activation = "enabled"
     if (nextCanonical !== undefined) provider.canonical = nextCanonical
-    if (item.name) provider.name = item.name
-    if (item.package !== undefined) provider.package = item.package
+    if (!protectAcpRoute && item.name) provider.name = item.name
+    if (!protectAcpRoute && item.package !== undefined && !(blockEmptyPackage && item.package === "")) {
+      provider.package = item.package
+    }
+    if (retainedPackage && !provider.package) {
+      provider.package = retainedPackage
+    }
+    if (allowLocalAcp && !integrationID && item.acp !== undefined && item.package === undefined) {
+      provider.package = ""
+    }
     if (item.compatibility !== undefined) provider.compatibility = { ...provider.compatibility, ...item.compatibility }
     if (item.settings !== undefined) provider.settings = Provider.mergeOverlay(provider.settings, item.settings)
     if (item.headers !== undefined) provider.headers = Provider.mergeHeaders(provider.headers, item.headers)
     if (item.body !== undefined) provider.body = Provider.mergeOverlay(provider.body, item.body)
   })
-  if (item.canonical !== undefined) canonicals?.set(providerID, item.canonical)
+  if (canonical !== undefined) canonicals?.set(providerID, canonical)
   return { current, source, changed }
+}
+
+type AcpModelProtection = {
+  readonly protectedAcp: true
+  readonly existingAcpModel: boolean
+  readonly itemApiPackage: string | undefined
+}
+
+/**
+ * Unifies model package resolution across both provider and model transforms:
+ * - On protected ACP providers, existing ACP models keep `package: ""` so untrusted/project config cannot shadow them.
+ * - New or non-ACP project API models keep their explicit `config.package` (or provider-level `itemApiPackage`) so they are never turned into ACP models.
+ */
+function applyModelPackage(
+  model: { package?: string | undefined },
+  itemPackage: string | undefined,
+  configPackage: string | undefined,
+  options: {
+    readonly protectedAcp: boolean
+    readonly existingAcpModel: boolean
+    readonly itemApiPackage: string | undefined
+    readonly inherit: boolean
+  },
+) {
+  if (options.protectedAcp) {
+    if (!options.existingAcpModel) {
+      if (configPackage) {
+        model.package = configPackage
+        return
+      }
+      if (!model.package && options.itemApiPackage) {
+        model.package = options.itemApiPackage
+      }
+    }
+    return
+  }
+  if (options.inherit && itemPackage !== undefined) model.package = undefined
+  if (configPackage !== undefined) model.package = configPackage
 }
 
 /** Applies one configured model's fields (before variant spelling, so sibling packages/enabled flags are settled). */
@@ -293,12 +497,12 @@ function overlayFields(
   id: string,
   config: NonNullable<ConfigProvider.Info["models"]>[string],
   inherit: { readonly base: Model.Info | undefined; readonly reset?: boolean } | undefined,
+  acpProtection?: AcpModelProtection,
 ) {
   models.update(providerID, id, (model) => {
     if (inherit) {
       if (inherit.base) Object.assign(model, structuredClone(inherit.base))
       else if (inherit.reset) Object.assign(model, Model.Info.default(Provider.ID.make(providerID), Model.ID.make(id)))
-      if (item.package !== undefined) model.package = undefined
       if (item.settings?.baseURL !== undefined && model.settings) delete model.settings.baseURL
     }
     if (config.type !== undefined) model.type = config.type
@@ -307,7 +511,12 @@ function overlayFields(
     if (config.modelID !== undefined) model.modelID = config.modelID
     if (config.releaseDate !== undefined) model.time = { released: Date.parse(config.releaseDate) }
     if (config.compatibility !== undefined) model.compatibility = { ...model.compatibility, ...config.compatibility }
-    if (config.package !== undefined) model.package = config.package
+    applyModelPackage(model, item.package, config.package, {
+      protectedAcp: acpProtection?.protectedAcp ?? false,
+      existingAcpModel: acpProtection?.existingAcpModel ?? false,
+      itemApiPackage: acpProtection?.itemApiPackage,
+      inherit: inherit !== undefined,
+    })
     if (config.realtime !== undefined)
       model.realtime = {
         protocol: config.realtime.protocol,

@@ -289,4 +289,7 @@ impl Client {
     endpoint!(" `GET /api/config` (`get`)", config_get, config_get_call, json, ConfigGetOutput, input: ConfigGetInput);
     endpoint!(" `GET /api/config/shell` (`shells`)", config_shells, config_shells_call, json, ConfigShellsOutput);
     endpoint!(" `PATCH /api/experimental/config` (`update`)", experimental_config_update, experimental_config_update_call, empty, (), input: ExperimentalConfigUpdateInput);
+    endpoint!(" `GET /api/experimental/acp/backends` (`backends`)", experimental_acp_backends, experimental_acp_backends_call, json, ExperimentalAcpBackendsOutput, input: ExperimentalAcpBackendsInput);
+    endpoint!(" `GET /api/experimental/acp/backends/:backend/sessions` (`sessions`)", experimental_acp_sessions, experimental_acp_sessions_call, json, ExperimentalAcpSessionsOutput, input: ExperimentalAcpSessionsInput);
+    endpoint!(" `POST /api/experimental/acp/backends/:backend/sessions/open` (`open`)", experimental_acp_open, experimental_acp_open_call, json, ExperimentalAcpOpenOutput, input: ExperimentalAcpOpenInput);
 }

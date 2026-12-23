@@ -1,0 +1,302 @@
+---
+title: "Antigravity ACP"
+description: "Build, configure, and use the Antigravity ACP provider and fork features in OpenCode."
+noindex: true
+---
+
+This fork (`acp-full-support`) extends OpenCode with a local Google Antigravity ACP provider, an HTTP MCP tool bridge, multi-account profile management, external ACP session discovery, and trusted local ACP provider configuration.
+
+Official installers and packages (`opencode.ai/v2/install`, `@opencode/cli`, and `anomalyco/tap/opencode-v2`) ship upstream OpenCode and do not include these fork features. Build and install from this fork to use them.
+
+## Build and install from source
+
+Install `git`, `bun` matching the `packageManager` version in `package.json`, and the `agy` CLI before building.
+
+```bash
+git clone --branch acp-full-support https://github.com/40960/opencode.git
+cd opencode
+bun install
+```
+
+Build a single-platform CLI binary from `packages/cli`.
+
+```bash
+cd packages/cli
+BASE_VER=$(bun -e 'console.log(require("./package.json").version)')
+SHA=$(git rev-parse --short=10 HEAD)
+STAMP=$(date -u +%Y%m%d%H%M)
+
+OPENCODE_CHANNEL=dev \
+OPENCODE_VERSION="${BASE_VER}+acp.full.support.${SHA}.${STAMP}" \
+  bun run script/build.ts --single --skip-web-ui
+```
+
+Verify the generated binary under `packages/cli/dist/cli-<os>-<arch>/bin/opencode` and install it atomically so a running service is never corrupted (Linux/macOS example).
+
+```bash
+BUILT_BIN="$(ls ./dist/cli-*/bin/opencode | head -n 1)"
+"$BUILT_BIN" --version
+
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+mkdir -p "$(dirname "$TARGET_BIN")"
+install -m 755 "$BUILT_BIN" "${TARGET_BIN}.new"
+mv "${TARGET_BIN}.new" "$TARGET_BIN"
+```
+
+Because this installs outside the default `PATH`, subsequent commands in this guide invoke `"$TARGET_BIN"` (including `serve` and `auth`). In a new terminal or after changing directories, set `TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"` again or add `$(dirname "$TARGET_BIN")` to your `PATH`.
+
+Two build variables are critical when running against existing sessions or OpenChamber.
+
+| Variable | Value | Why it matters |
+| --- | --- | --- |
+| `OPENCODE_CHANNEL` | `dev` | Opens the main `opencode.db` instead of a blank channel database, keeps dev feature-flag defaults on, and avoids release-notes requirements. |
+| `OPENCODE_VERSION` | `<base>+acp.full.support.<sha>.<stamp>` | Emits a valid semver `>= 2.2.4` instead of `0.0.0-...`, which OpenChamber rejects on startup. |
+
+Omit `--skip-ripgrep` unless `rg` is guaranteed on your service `PATH`. Subsequent rebuilds on the same machine can pass `--skip-install` for faster builds.
+
+## Server PATH requirements
+
+OpenCode starts `agy acp` from the server process `PATH` rather than reading or copying Google OAuth tokens. Interactive shells often add `~/.local/bin` or custom binary directories that background services (`systemd --user`, `launchd`, or OpenChamber daemons) do not inherit.
+
+Check where `agy` lives in your interactive shell.
+
+```bash
+which agy
+agy login --status
+```
+
+Ensure the directory containing `agy` is present in the `PATH` of the process running `opencode` or `openchamber`. If `agy` is missing from the server `PATH`, the `antigravity` provider stays registered with an empty model list and logs a warning to check `agy` and `agy login`.
+
+## Enable features and flags
+
+Standard flags default to on in `local` and `dev` builds and off in release builds.
+
+| Flag | Default (dev / release) | Scope |
+| --- | --- | --- |
+| `antigravity` | on / off | Registers the Google Antigravity ACP provider and model catalog. |
+| `acp_external_sessions` | on / off | Enables discovering and lazily attaching external ACP sessions in the API and TUI. |
+| `acp_generate_text` | follows `antigravity` | Routes explicit Antigravity calls to shared `Generate.text` (`POST /api/experimental/generate/text` and plugin `generate.text`). Does not control session titles. |
+| `acp_mid_turn_steer` | on / off | Forwards mid-turn `delivery: "steer"` user prompts into a running eligible Antigravity peer. |
+| `acp_tool_batch_split` | on / off | Splits ACP assistant messages at completed tool-batch boundaries when visible non-whitespace assistant text follows. |
+
+Enable or disable server-side flags in `opencode.json` under `experimental`, or override them with `OPENCODE_FLAGS` on the server process.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "experimental": {
+    "antigravity": true,
+    "acp_external_sessions": true,
+    "acp_generate_text": true,
+    "acp_mid_turn_steer": true,
+    "acp_tool_batch_split": true
+  }
+}
+```
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=antigravity,acp_external_sessions "$TARGET_BIN" serve
+```
+
+In release builds, the TUI evaluates `acp_external_sessions` independently from its own CLI config (`~/.config/opencode/cli.json`) and process environment rather than the server's `opencode.json`. To enable external ACP sessions in both the API and the TUI on a release build, enable `acp_external_sessions` on the server **and** in `~/.config/opencode/cli.json` (or via `OPENCODE_FLAGS` when launching the TUI):
+
+```json title="cli.json"
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "experimental": {
+    "acp_external_sessions": true
+  }
+}
+```
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=acp_external_sessions "$TARGET_BIN"
+```
+
+Use `-<flag>` in `OPENCODE_FLAGS` (such as `OPENCODE_FLAGS=-acp_generate_text`) or `false` in `experimental` to opt out.
+
+## Accounts, login, and switching
+
+OpenCode never stores Google OAuth tokens. `agy` owns authentication, token refresh, quota, and execution. Three account modes are supported.
+
+### Default HOME login
+
+Sign in with `agy` in your default `HOME` directory.
+
+```bash
+agy login
+agy login --status
+```
+
+When no Antigravity credential is selected in OpenCode, the provider uses your default `HOME`.
+
+### Managed in-app login
+
+Select **Google Antigravity** in `/connect` and choose **Sign in with Google Antigravity (agy login)** (`antigravity-login`).
+
+1. OpenCode creates an isolated directory under `<dataDir>/antigravity-profiles/profile_<uuid>` with mode `0700`.
+2. OpenCode runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected to that directory and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, then displays the sign-in URL.
+3. Paste the authorization code or full callback URL to complete sign-in. OpenCode verifies the profile with `agy login --status` and saves only the profile path and optional email label.
+
+Revoking a managed credential deletes its directory under `antigravity-profiles/`.
+
+### External profile directory
+
+Sign in to a separate profile directory yourself so your default `HOME` stays untouched. Set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` so `agy` stores credentials inside the profile directory instead of the OS keyring.
+
+```bash
+HOME="$HOME/.antigravity-profiles/work" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login
+```
+
+On Windows Command Prompt, set `USERPROFILE` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` for the login command.
+
+```cmd
+set "USERPROFILE=C:\Users\you\.antigravity-profiles\work" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login
+```
+
+Then select **Existing Antigravity profile directory** (`antigravity-profile`) in `/connect` and enter that path (or leave it empty to bind the default `HOME`). Revoking an external profile credential never deletes your directory.
+
+### Switching accounts and session behavior
+
+Switching the active Antigravity account in `/connect` triggers a fresh model discovery pass. If discovery fails temporarily while a cached catalog exists and `agy` is on `PATH`, OpenCode retains the cached models and updates the connection status using `agy login --status`.
+
+Account switches affect ordinary sessions and externally attached sessions differently.
+
+- **Ordinary OpenCode sessions** store `accountKey` in their ACP checkpoint. After an account switch, the previous checkpoint is not reused and OpenCode cleanly rebuilds a fresh ACP session from bounded OpenCode history under the new account.
+- **Externally attached ACP sessions** (`acp_external_sessions`) strictly bind to their original `backendID`, `cwd`, `workspaceID`, and `accountKey`. Switching accounts causes resume to fail closed instead of silently creating a replacement session.
+
+## Connect OpenChamber
+
+How you wire OpenChamber depends on whether OpenChamber launches OpenCode itself (managed launch) or connects to an existing standalone backend.
+
+- **Managed launch:** OpenChamber's CLI preflight checks for an `opencode` binary before reading `~/.config/openchamber/settings.json`. Pass `OPENCODE_BINARY` pointing to `"$TARGET_BIN"` when starting `openchamber serve` (or in your service environment), keep any existing `"opencodeBinary"` entry in `~/.config/openchamber/settings.json` set to the same path, and include `OPENCODE_FLAGS` and `agy`'s directory on `PATH`.
+- **Standalone / existing backend:** Even in standalone mode, `openchamber serve` still runs its local CLI preflight, which can be satisfied by an available bundled backend; otherwise an executable `opencode` is required on `PATH` or via `OPENCODE_BINARY`. To connect strictly to your standalone server without OpenChamber starting one, set **both** `OPENCODE_SKIP_START=true` and an `OPENCODE_HOST` URL with an explicit port (for example `http://127.0.0.1:4096`; for a local backend you can also use `OPENCODE_PORT=4096`). Setting `OPENCODE_SKIP_START=true` alone is not enough, and the fork binary (`"$TARGET_BIN"`), `OPENCODE_FLAGS`, and `PATH` containing `agy` must be configured on the standalone backend process itself.
+
+Start a managed `openchamber serve` session directly with the fork binary:
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_BINARY="$TARGET_BIN" OPENCODE_FLAGS=antigravity openchamber serve
+```
+
+Or run a standalone OpenCode backend and connect OpenChamber to it:
+
+```bash
+# Terminal 1: start the standalone fork backend (with agy on PATH)
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=antigravity "$TARGET_BIN" serve --hostname 127.0.0.1 --port 4096
+
+# Terminal 2: attach OpenChamber (local CLI preflight uses an available bundled backend, or requires PATH / OPENCODE_BINARY)
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_BINARY="$TARGET_BIN" \
+OPENCODE_SKIP_START=true \
+OPENCODE_HOST=http://127.0.0.1:4096 \
+  openchamber serve
+```
+
+On Linux with `systemd --user` (managed launch), add a drop-in override such as `~/.config/systemd/user/openchamber.service.d/40-opencode-acp.conf`.
+
+```ini
+[Service]
+Environment=OPENCODE_BINARY=/home/<user>/.local/opt/opencode-acp/bin/opencode
+Environment=OPENCODE_FLAGS=antigravity
+Environment=PATH=/home/<user>/.local/bin:/home/<user>/.opencode/bin:/home/<user>/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+```
+
+Reload and restart the service, then query `/health` on OpenChamber's actual listen host and port (replace `127.0.0.1:3000` if configured differently). Verify `openCodeRunning`, `isOpenCodeReady`, and `lastOpenCodeError`, and in managed-launch mode confirm `opencodeBinaryResolved` matches `"$TARGET_BIN"`.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart openchamber.service
+curl -sS -m 5 http://127.0.0.1:3000/health
+```
+
+Note that `opencodeBinaryResolved` only reflects the local binary path OpenChamber resolved; it does not prove the running binary or flags of an external backend connected via `OPENCODE_SKIP_START=true` with `OPENCODE_HOST` or `OPENCODE_PORT`.
+
+On macOS (`launchd` or `openchamber serve`), export `OPENCODE_BINARY`, `OPENCODE_FLAGS`, and a `PATH` containing `agy` in your service environment (or configure the standalone backend directly when attaching with `OPENCODE_SKIP_START=true` and `OPENCODE_HOST` / `OPENCODE_PORT`), then verify `/health` at the active listen address and port.
+
+## Common features
+
+### Model catalog and variants
+
+OpenCode groups legacy `agy` effort variants (`-low`, `-medium`, `-high`, `-xhigh`) into one catalog model with selectable variants, defaulting to `high` when available. Exact legacy model IDs remain accepted for dispatch.
+
+### OpenCode tool bridge
+
+When `agy` advertises HTTP MCP support, OpenCode attaches a per-session loopback HTTP MCP bridge with a per-instance bearer token.
+
+- `shell` is exposed directly when allowed by the session permission filter, with `background` and `timeout` so background commands report back and wake the session.
+- `subagent` is exposed directly while below `experimental.subagent_depth` (default `1`) and spawns full OpenCode child sessions.
+- `question` is exposed directly when available so interactive clients can render structured forms.
+- Eligible MCP and plugin tools are exposed through `execute` when Code Mode is active, or directly when `execute` is denied.
+
+### Plan mode and compaction
+
+When `agy` advertises both `plan` and `default` modes, OpenCode selects `plan` for the Plan agent and read-only permission policies, and `default` otherwise. Both manual `/compact` and automatic turn-boundary compaction run through Antigravity itself on the selected model without switching providers.
+
+### Custom local ACP providers
+
+Trusted local user and project config documents (excluding remote integration and well-known documents) can register additional local ACP agents via `providers.<id>.acp`.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "my-acp": {
+      "name": "My ACP Agent",
+      "acp": {
+        "command": ["my-acp-agent", "--stdio"],
+        "env": {
+          "MY_AGENT_MODE": "strict"
+        }
+      }
+    }
+  }
+}
+```
+
+Configured ACP providers synthesize a `default` model when no `models` are listed, omit `command` and `env` from public `/api/provider` responses, use fail-closed permission mapping (`unmappedTools`), and refuse IDs that collide with built-in ACP backends. Treat project `opencode.json` files as executable code and review them before opening untrusted repositories.
+
+<a id="opt-in-mid-turn-steering" aria-hidden="true" />
+
+### Mid-turn steering
+
+`acp_mid_turn_steer` (on by default in `local` and `dev` builds, off in release builds; override with `experimental.acp_mid_turn_steer` or `OPENCODE_FLAGS`) forwards mid-turn `delivery: "steer"` prompts into an active Antigravity turn without cancelling running tools. Disabling `acp_mid_turn_steer` via configuration takes effect from subsequent turns and does not disable steering for a turn that is already running. In-turn forwarding requires a peer that advertises `_meta.antigravity.midTurnSteer: true`, or `Antigravity ACP Server` `>= 1.5.29` (unless `_meta.antigravity.midTurnSteer` is explicitly `false`), with unchanged account, model, agent, working directory, and permission policy, and usage below the compaction threshold. While a permission response is pending write on the wire, steers are temporarily held rather than immediately deferred to the next turn; once the permission response finishes writing, if the same turn is still active and the other conditions still hold, the steer still forwards within that turn. If those eligibility conditions are not met (or the turn ends before promotion), inputs still in the inbox remain pending for normal turn-boundary delivery without interrupting running tools. By contrast, inputs that have already been dequeued and are awaiting wire write are recorded as unsent and have their pending handoff cleared if the active turn ends in a refusal, terminal failure, or user Stop; only a server shutdown preserves the pending handoff record for restart recovery.
+
+### Tool-batch message splitting
+
+`acp_tool_batch_split` (on by default in `local` and `dev` builds, off in release builds; override with `experimental.acp_tool_batch_split` or `OPENCODE_FLAGS`) conditionally splits a long ACP turn into consecutive assistant messages when a completed tool batch is followed by visible non-whitespace assistant text. To keep snapshots and file ownership consistent, OpenCode protectively skips splitting if the current segment has a start snapshot and boundary snapshot capture fails, or if a new tool frame arrives while capturing the boundary snapshot. Same-RPC continuation after a split preserves checkpoint reuse; checkpoint reuse is abandoned when local records can no longer be reliably realigned with peer context (for example, when a late frame arrives for an already-closed segment from a prior RPC, or when a post-split steer was written without forming a separate segment).
+
+### Prompt diagnostics
+
+Start the server with `OPENCODE_ACP_TRACE=1` and inspect `ACP prompt trace` info logs to correlate `prompt.assembled`, `prompt.written`, `peer.update`, `peer.permission`, and `peer.response` events by `sessionID` and `assistantMessageID`. Trace logs omit message bodies, file paths, tool arguments, remote session IDs, and credentials.
+
+## Limitations and tested boundaries
+
+- **Release builds disable flags by default.** Build with `OPENCODE_CHANNEL=dev`, or enable `antigravity`, `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` explicitly in release builds.
+- **Built-in file tools stay in the external harness.** `agy` executes its own file read, write, edit, search, and web tools. OpenCode evaluates ACP permission requests it receives, but actions `agy` executes without requesting client permission remain governed by `agy`'s own settings.
+- **`ask_question` is unsupported in ACP v1.** OpenCode does not advertise ACP elicitation and instructs the agent to call the bridged `question` tool when available, or ask in plain text otherwise.
+- **Two subagent paths exist.** OpenCode's bridged `subagent` creates visible, stoppable, recoverable OpenCode child sessions and wakes the parent when done. Antigravity's built-in `invoke_subagent` asks no permission, does not stream child activity over ACP v1, and cannot be stopped or recovered by OpenCode.
+- **Context window caps and config overrides.** `agy acp` reports the underlying model's physical window in `usage_update.size`. OpenCode persists raw observed sizes in plugin storage and caps published `limit.context` to known compaction ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5). Explicit `providers.antigravity.models.<id>.limit.context` overrides in `opencode.json` win over both discovered and capped values. Setting a non-empty `package` on `providers.antigravity` routes it as an API provider and drops discovered ACP models.
+- **Profile isolation is login-state only.** Managed and external profiles redirect `HOME` (and `USERPROFILE` on Windows) and set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` for `agy`, not for host tools. Before launching `agy` on an isolated profile, OpenCode idempotently migrates legacy unified-session markers fail-closed, rejecting invalid, symlinked, or ambiguous leftover plain-token states and checking unified-token readability during that legacy migration branch (rather than as a general readability check on every launch). The child process inherits the server OS user and environment variables; use separate OS users or containers for mutually untrusted profiles.
+- **Stateless text isolation and token refresh boundaries.** For titles and shared `Generate.text`, OpenCode launches `agy` in a disposable temporary `HOME` with strict settings (`agentMode: ""`, `toolPermission: "strict"`, `--sandbox`, no host MCP servers) and links only `.gemini/antigravity-cli` so sibling locks and atomic credential renames resolve to the same files. This deliberately shares `agy` application state (cache, databases, crash reports) and is not OS-level sandboxing. Automated verification covers Core lock/atomic-replacement tests and Linux `agy` 1.5.30 offline traces (`initialize` and `session/new` with synthetic logins and bus); it does **not** verify live OAuth token refresh, `agy`'s internal lock implementation, OS keyring authentication, post-login hooks, Windows, or macOS.
+
+For full protocol and architecture details, see [antigravity-acp-provider.md](https://github.com/40960/opencode/blob/acp-full-support/specs/v2/antigravity-acp-provider.md).
+
+## Upstream release tracking
+
+This fork tracks official `anomalyco/opencode` releases, including minor and patch releases (for example `v2.5.x`), on the `acp-full-support` branch.
+
+- New upstream release tags are merged into `acp-full-support` after updating dependencies (`bun install --frozen-lockfile`) and verifying package typechecks and ACP test suites.
+- Upstream PR branches remain separate from release-bump merges so upstream contributions stay focused and clean.
+
+## Contributing
+
+Contributions to fork-specific ACP features, bug fixes, and documentation are welcome on `acp-full-support`.
+
+- Target pull requests for fork features at `acp-full-support` on [40960/opencode](https://github.com/40960/opencode).
+- General OpenCode bugs and features unrelated to this fork belong upstream at [anomalyco/opencode](https://github.com/anomalyco/opencode).
+- Follow the repository style and PR conventions in [AGENTS.md](https://github.com/40960/opencode/blob/acp-full-support/AGENTS.md) and [CONTRIBUTING.md](https://github.com/40960/opencode/blob/acp-full-support/CONTRIBUTING.md), including conventional commit titles (`type(scope): summary`).
+- Run `bun typecheck` and targeted tests from the affected package directory (for example `packages/core` or `packages/server`) before opening a pull request.

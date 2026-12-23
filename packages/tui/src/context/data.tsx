@@ -10,7 +10,11 @@ import { useTranscriptMedia } from "../config/flag"
 export { locationKey } from "@opencode/client/solid"
 export type { FormWithLocation } from "@opencode/client/solid"
 
-export const { use: useData, provider: DataProvider, context: DataContext } = createSimpleContext({
+export const {
+  use: useData,
+  provider: DataProvider,
+  context: DataContext,
+} = createSimpleContext({
   name: "Data",
   init: (props: { directory: string }) => {
     const client = useClient()
@@ -43,7 +47,7 @@ export const { use: useData, provider: DataProvider, context: DataContext } = cr
         ...data.location,
         async sync(ref?: LocationRef) {
           await data.location.syncInfo(ref)
-          await Promise.all([data.location.sync(ref), data.location.config.sync(ref)])
+          await data.location.sync(ref)
         },
       },
       session: {

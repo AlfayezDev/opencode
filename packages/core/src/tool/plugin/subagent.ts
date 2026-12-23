@@ -18,6 +18,26 @@ import { Flag } from "../../flag.js"
 
 export const name = "subagent"
 
+/** Builds the agent list shown in the subagent tool's description. */
+export const availableSubagents = (agents: ReadonlyArray<Agent.Info>, selected: Agent.Info) => {
+  const available = agents
+    .filter(
+      (agent) =>
+        agent.mode !== "primary" &&
+        !agent.hidden &&
+        Permission.evaluate(name, agent.id, selected.permissions).effect !== "deny",
+    )
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+  if (available.length === 0) return undefined
+  return [
+    "Available subagents:",
+    ...available.map(
+      (agent) =>
+        `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`,
+    ),
+  ].join("\n")
+}
+
 export const backgroundResult = (sessionID: SessionSchema.ID, join = false) => ({
   sessionID,
   status: "running" as const,
@@ -244,24 +264,9 @@ export const Plugin = {
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)
         if (!selected) return
-        const available = (yield* agents.list())
-          .filter(
-            (agent) =>
-              agent.mode !== "primary" &&
-              !agent.hidden &&
-              Permission.evaluate(name, agent.id, selected.permissions).effect !== "deny",
-          )
-          .toSorted((a, b) => a.id.localeCompare(b.id))
-        if (available.length === 0) return
-        tool.description = [
-          tool.description,
-          "",
-          "Available subagents:",
-          ...available.map(
-            (agent) =>
-              `- ${agent.id}: ${agent.description ?? "This subagent should only be called when explicitly requested."}`,
-          ),
-        ].join("\n")
+        const list = availableSubagents(yield* agents.list(), selected)
+        if (list === undefined) return
+        tool.description = [tool.description, "", list].join("\n")
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

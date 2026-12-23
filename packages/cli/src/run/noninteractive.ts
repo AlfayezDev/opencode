@@ -239,6 +239,7 @@ export async function runNonInteractivePrompt(input: Input) {
   const lifecycle = async () => {
     // admitting
     if (input.agent) await input.client.session.switchAgent({ sessionID: input.sessionID, agent: input.agent })
+    if (input.signal.aborted) return
     if (input.model) await input.client.session.switchModel({ sessionID: input.sessionID, model: input.model })
     if (input.signal.aborted) return
     // A failed stream rejects whatever wait is pending, since no further end could be seen.
@@ -660,12 +661,17 @@ function renderer(input: Input) {
             timestamp,
           )
         }
-        if (seen !== "ended" && message.finish && message.tokens)
+        if (
+          seen !== "ended" &&
+          message.finish &&
+          (message.tokens ||
+            (message.finish === "tool-calls" && !message.error && message.time.completed !== undefined))
+        )
           step("step-finish", timestamp, id("step-finish"), message.id, {
             reason: message.finish,
             snapshot: message.snapshot?.end,
             cost: message.cost ?? 0,
-            tokens: message.tokens,
+            tokens: message.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           })
       }
     },

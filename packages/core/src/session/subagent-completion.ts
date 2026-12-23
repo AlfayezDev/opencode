@@ -3,9 +3,11 @@ export * as SubagentCompletion from "./subagent-completion.js"
 import { Effect } from "effect"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
+import { backendOf } from "./acp/mapping.js"
 import type { SessionBackground } from "./background.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
+import type { SessionStore } from "./store.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
@@ -19,13 +21,59 @@ export interface SyntheticSession<E = never> {
     readonly text: string
     readonly description?: string
     readonly metadata?: SessionSchema.Metadata
+    readonly result?: boolean
   }) => Effect.Effect<unknown, E>
 }
 
-export function text(message: SessionMessage.Info | undefined) {
-  if (message?.type !== "assistant") return NO_TEXT
-  return texts([message])
-}
+export const text = Effect.fnUntraced(function* <E>(
+  sessionID: SessionSchema.ID,
+  last: SessionMessage.Assistant | undefined,
+  read: (input: SessionStore.MessagesInput) => Effect.Effect<readonly SessionMessage.Info[], E>,
+) {
+  if (!last) return NO_TEXT
+  const segments = [last]
+  const backend = backendOf(last)
+  if (backend !== undefined) {
+    // An intermediate ACP tool-calls step and its successor are committed together. Only
+    // follow these adjacent segments; a user message, synthetic notice or final step ends the chain.
+    while (true) {
+      const [previous] = yield* read({
+        sessionID,
+        limit: 1,
+        order: "asc",
+        cursor: { id: segments[segments.length - 1]!.id, direction: "previous" },
+      })
+      if (
+        previous?.type !== "assistant" ||
+        previous.finish !== "tool-calls" ||
+        previous.native?.usageReported !== false ||
+        backendOf(previous) !== backend
+      )
+        break
+      segments.push(previous)
+    }
+  }
+  return (
+    segments
+      .reverse()
+      .flatMap((message) => message.content.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])))
+      .join("\n\n") || NO_TEXT
+  )
+})
+
+/** Joins the text of one or more final assistant messages, preserving adjacent ACP tool-batch split segments. */
+export const joinTexts = Effect.fnUntraced(function* <E>(
+  sessionID: SessionSchema.ID,
+  messages: ReadonlyArray<SessionMessage.Assistant>,
+  read: (input: SessionStore.MessagesInput) => Effect.Effect<readonly SessionMessage.Info[], E>,
+) {
+  const parts: string[] = []
+  for (const message of messages) {
+    const value = yield* text(sessionID, message, read)
+    if (value !== NO_TEXT) parts.push(value)
+  }
+  return parts.join("\n\n") || NO_TEXT
+})
 
 /** Joins the text of one or more assistant messages in order with a blank line, or NO_TEXT when none has text. */
 export function texts(messages: ReadonlyArray<SessionMessage.Info>) {
@@ -95,6 +143,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
   const state = input.status === "completed" && outstanding?.length ? "running" : input.status
   const formatted = formatBody(body, recovery.childSessionID, outstanding)
   yield* sessions.synthetic({
+    result: true,
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
     description: recovery.description,

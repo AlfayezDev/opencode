@@ -524,6 +524,8 @@ export type ConfigCompactionPercent = string
 
 export type ConfigWorktree = { directory: string }
 
+export type ConfigProviderAcp = { command: [string, ...Array<string>]; env?: { [x: string]: string } }
+
 export type ConfigProviderDiscoveryFormat = "openai" | "openrouter" | "litellm"
 
 export type ConfigModelReasoning =
@@ -533,6 +535,8 @@ export type ConfigModelReasoning =
 export type ConfigIdentityToken = "access" | "id"
 
 export type ConfigShellOption = { path: string; name: string; acceptable: boolean }
+
+export type AcpExternalSession = { sessionId: string; cwd: string; title?: string; updatedAt?: string }
 
 export type LocationPublicRef = { directory: AbsolutePath }
 
@@ -550,6 +554,8 @@ export type LocationPublicInfo = {
 }
 
 export type ModelRef = { id: string; providerID: ProviderID; variant?: string }
+
+export type AcpBackendInfo = { id: string; name: string; providerID: ProviderID }
 
 export type ProviderCache = { ttl?: ProviderCacheTTL; warming?: ProviderCacheWarming }
 
@@ -1359,6 +1365,13 @@ export type ConfigModelCapabilities = {
   output?: Array<string>
   temperature?: boolean
   reasoning?: ConfigModelReasoning
+}
+
+export type AcpExternalSessionList = {
+  supportsList: boolean
+  sessions: Array<AcpExternalSession>
+  nextCursor?: string
+  accountContext?: string
 }
 
 export type SessionMessageLocationSwitched = {
@@ -3085,6 +3098,7 @@ export type ConfigEntry =
             name?: string
             env?: Array<string>
             package?: string
+            acp?: ConfigProviderAcp
             compatibility?: ProviderCompatibility
             settings?: ConfigProviderSettings
             headers?: { [x: string]: string }
@@ -3150,6 +3164,11 @@ export type ConfigEntry =
           codemode_vm?: boolean
           session_tools?: boolean
           all_flags?: boolean
+          antigravity?: boolean
+          acp_generate_text?: boolean
+          acp_external_sessions?: boolean
+          acp_mid_turn_steer?: boolean
+          acp_tool_batch_split?: boolean
           todo?: boolean
           media_blob?: boolean
           session_asset?: boolean
@@ -3333,6 +3352,13 @@ export type AgentInfo = {
 export type SessionsResponse = {
   data: Array<SessionInfo>
   cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
+}
+
+export type AcpOpenExternalResponse = {
+  session: SessionInfo
+  created: boolean
+  backendID: string
+  externalSessionId: string
 }
 
 export type AutomationInfo = {
@@ -5903,6 +5929,30 @@ export type ExperimentalConfigUpdateInput = {
 }
 
 export type ExperimentalConfigUpdateOutput = void
+
+export type ExperimentalAcpBackendsInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalAcpBackendsOutput = { location: LocationPublicRef; data: Array<AcpBackendInfo> }
+
+export type ExperimentalAcpSessionsInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly cursor?: string | undefined
+}
+
+export type ExperimentalAcpSessionsOutput = { location: LocationPublicRef; data: AcpExternalSessionList }
+
+export type ExperimentalAcpOpenInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionId: string
+  readonly title?: string | undefined
+  readonly accountContext?: string | undefined
+}
+
+export type ExperimentalAcpOpenOutput = AcpOpenExternalResponse
 
 /** @deprecated Use `ExperimentalSessionStatsInput`. Removed in the next minor. */
 export type SessionStatsInput = ExperimentalSessionStatsInput

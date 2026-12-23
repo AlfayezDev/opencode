@@ -8,6 +8,15 @@ export const wildcard = "all"
  * named explicitly in `experimental.<key>` or `OPENCODE_FLAGS`. Read a flag with Core's `Flag.enabled("<key>")`.
  */
 export const registry = {
+  antigravity: "Offer Antigravity models through the locally authenticated agy ACP agent.",
+  acp_generate_text:
+    "Allow explicit Antigravity models for stateless text generation. Starts a local agy process with terminal restrictions and consumes account quota. Follows Antigravity by default; set false to disable.",
+  acp_external_sessions:
+    "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI.",
+  acp_mid_turn_steer:
+    "Allow mid-turn steering of active ACP turns by forwarding steered prompts into the running peer session.",
+  acp_tool_batch_split:
+    "Split ACP assistant messages at completed tool-batch boundaries when visible non-whitespace assistant text follows.",
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
   session_asset:
@@ -54,7 +63,13 @@ export const registry = {
 export type Key = keyof typeof registry
 
 /** Flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI. */
-export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]
+export const ui: readonly Key[] = [
+  "full_codemode",
+  "mcp_apps",
+  "sidebar_multi_select",
+  "no_project",
+  "acp_external_sessions",
+]
 
 export const optInOnly: ReadonlySet<Key> = new Set(["todo", "model_speeds"])
 

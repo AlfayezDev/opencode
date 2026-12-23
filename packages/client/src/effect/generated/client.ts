@@ -397,6 +397,12 @@ import type {
   ConfigShellsOutput,
   ExperimentalConfigUpdateInput,
   ExperimentalConfigUpdateOutput,
+  ExperimentalAcpBackendsInput,
+  ExperimentalAcpBackendsOutput,
+  ExperimentalAcpSessionsInput,
+  ExperimentalAcpSessionsOutput,
+  ExperimentalAcpOpenInput,
+  ExperimentalAcpOpenOutput,
 } from "../api/api.js"
 import { ClientError } from "./client-error.js"
 
@@ -2513,6 +2519,34 @@ const adaptGroupExperimentalConfig = (raw: RawClient["server.config"]) => ({
   update: EndpointExperimentalConfigUpdate(raw),
 })
 
+const EndpointExperimentalAcpBackends = (raw: RawClient["server.acp"]) => (input?: ExperimentalAcpBackendsInput) =>
+  preserveEffect<ExperimentalAcpBackendsOutput>()(
+    raw["acp.backends"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalAcpSessions = (raw: RawClient["server.acp"]) => (input: ExperimentalAcpSessionsInput) =>
+  preserveEffect<ExperimentalAcpSessionsOutput>()(
+    raw["acp.sessions"]({
+      params: { backend: input["backend"] },
+      query: { location: input["location"], cursor: input["cursor"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalAcpOpen = (raw: RawClient["server.acp"]) => (input: ExperimentalAcpOpenInput) =>
+  preserveEffect<ExperimentalAcpOpenOutput>()(
+    raw["acp.open"]({
+      params: { backend: input["backend"] },
+      query: { location: input["location"] },
+      payload: { sessionId: input["sessionId"], title: input["title"], accountContext: input["accountContext"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const adaptGroupExperimentalAcp = (raw: RawClient["server.acp"]) => ({
+  backends: EndpointExperimentalAcpBackends(raw),
+  sessions: EndpointExperimentalAcpSessions(raw),
+  open: EndpointExperimentalAcpOpen(raw),
+})
+
 const adaptClient = (raw: RawClient) => {
   const client = {
     server: adaptGroupServer(raw["server.server"]),
@@ -2532,6 +2566,7 @@ const adaptClient = (raw: RawClient) => {
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
       flag: adaptGroupExperimentalFlag(raw["server.flag"]),
       config: adaptGroupExperimentalConfig(raw["server.config"]),
+      acp: adaptGroupExperimentalAcp(raw["server.acp"]),
     },
     message: adaptGroupMessage(raw["server.message"]),
     model: adaptGroupModel(raw["server.model"]),

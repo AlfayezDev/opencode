@@ -1450,6 +1450,29 @@ describe("Session.prompt", () => {
       ).toEqual(["First prompt", "Background completion", "Second prompt"])
     }),
   )
+
+  it.effect("marks only resuming background results", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* Session.Service
+      yield* session.synthetic({ sessionID, text: "context", resume: false })
+      yield* session.synthetic({ sessionID, text: "notice" })
+      yield* session.synthetic({ sessionID, text: "result", result: true })
+      yield* session.synthetic({ sessionID, text: "explicit result", result: true, resume: true })
+      yield* session.synthetic({ sessionID, text: "quiet result", result: true, resume: false })
+      const items = yield* session.inbox(sessionID)
+      expect(items).toHaveLength(5)
+      for (const item of items) expect(item.payload).not.toHaveProperty("result")
+      const inbox = yield* SessionInbox.Service
+      const results: Array<boolean | undefined> = []
+      yield* inbox.promote(sessionID, "steer", (batch) => {
+        results.push(...batch.map((item) => item.result))
+        return true
+      })
+      expect(results).toEqual([false, false, true, true, false])
+      expect(Schema.decodeUnknownSync(SessionInbox.SyntheticPayload)({ text: "legacy" })).toEqual({ text: "legacy" })
+    }),
+  )
 })
 
 describe("Session.inbox", () => {

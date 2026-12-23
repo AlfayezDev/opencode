@@ -1424,6 +1424,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.step.ended") {
+      const omitUsage = event.data.finish === "tool-calls" && event.data.native?.usageReported === false
       const total =
         event.data.tokens.input +
         event.data.tokens.output +
@@ -1435,31 +1436,33 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const limit = state.stepModel ? input.contextLimit?.(state.stepModel) : undefined
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
-      const stepUsage =
-        total > 0
-          ? {
-              tokens: total,
-              percent: limit ? Math.round((total / limit) * 100) : undefined,
-              cacheHitPercent,
-            }
-          : undefined
-      if (stepUsage) state.lastUsage = stepUsage
-      if (event.data.cost > 0) state.fallbackCost = (state.fallbackCost ?? 0) + event.data.cost
-      // Never add step cost onto authoritative sessionCost (avoids double-counting when usage.updated arrives before step.ended).
-      const nextCost =
-        state.sessionCost !== undefined ? Math.max(state.sessionCost, state.fallbackCost ?? 0) : state.fallbackCost
-      if (!stepUsage) state.lastUsage = undefined
-      write([], {
-        usage:
-          stepUsage || (nextCost !== undefined && nextCost > 0)
+      if (!omitUsage) {
+        const stepUsage =
+          total > 0
             ? {
-                tokens: stepUsage?.tokens ?? 0,
-                ...(stepUsage?.percent !== undefined ? { percent: stepUsage.percent } : {}),
-                ...(stepUsage?.cacheHitPercent !== undefined ? { cacheHitPercent: stepUsage.cacheHitPercent } : {}),
-                ...(nextCost !== undefined && nextCost > 0 ? { cost: nextCost } : {}),
+                tokens: total,
+                percent: limit ? Math.round((total / limit) * 100) : undefined,
+                cacheHitPercent,
               }
-            : undefined,
-      })
+            : undefined
+        if (stepUsage) state.lastUsage = stepUsage
+        if (event.data.cost > 0) state.fallbackCost = (state.fallbackCost ?? 0) + event.data.cost
+        // Never add step cost onto authoritative sessionCost (avoids double-counting when usage.updated arrives before step.ended).
+        const nextCost =
+          state.sessionCost !== undefined ? Math.max(state.sessionCost, state.fallbackCost ?? 0) : state.fallbackCost
+        if (!stepUsage) state.lastUsage = undefined
+        write([], {
+          usage:
+            stepUsage || (nextCost !== undefined && nextCost > 0)
+              ? {
+                  tokens: stepUsage?.tokens ?? 0,
+                  ...(stepUsage?.percent !== undefined ? { percent: stepUsage.percent } : {}),
+                  ...(stepUsage?.cacheHitPercent !== undefined ? { cacheHitPercent: stepUsage.cacheHitPercent } : {}),
+                  ...(nextCost !== undefined && nextCost > 0 ? { cost: nextCost } : {}),
+                }
+              : undefined,
+        })
+      }
       return
     }
     if (event.type === "session.step.failed") {

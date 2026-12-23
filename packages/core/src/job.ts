@@ -29,6 +29,8 @@ import { SessionSchema } from "./session/schema.js"
 
 export type { Recovery }
 
+export const BackgroundSettled = Bus.ephemeral({ type: "job.background.settled", schema: {} })
+
 /** A session-wide background request releases the outer blocker; its nested waits keep their own deadlines. */
 export const BlockingParent = Context.Reference<string | undefined>("@opencode/Job/BlockingParent", {
   defaultValue: () => undefined,
@@ -460,7 +462,10 @@ export const make = Effect.gen(function* () {
       state.jobs,
       (
         jobs,
-      ): readonly [{ readonly info: Info; readonly recovery?: Recovery; readonly changed: boolean } | undefined, Map<string, Active>] => {
+      ): readonly [
+        { readonly info: Info; readonly recovery?: Recovery; readonly changed: boolean } | undefined,
+        Map<string, Active>,
+      ] => {
         const job = jobs.get(id)
         if (!job || job.info.status !== "running") return [undefined, jobs]
         if (progressEqual(job.info.progress, clean)) return [{ info: snapshot(job), changed: false }, jobs]
@@ -739,6 +744,7 @@ export const make = Effect.gen(function* () {
         next.delete(id)
         return next
       })
+      if (bus) yield* bus.publish(BackgroundSettled, {}, { global: true }).pipe(Effect.asVoid)
     }
     // Quiet and teardown cancels send no completion notice of their own. Let held ancestors recheck
     // whether this cancellation removed their last piece of blocking work.
@@ -768,18 +774,25 @@ export const make = Effect.gen(function* () {
       .filter((job) => job.info.status === "running" && matchesSession(job, sessionID))
       .map((job) => job.info.id)
     const cancelled = yield* Effect.forEach(ids, (id) => cancelInternal(id, options?.quiet ? "quiet" : "teardown"))
-    yield* db
+    const deleted = yield* db
       .delete(JobTable)
       .where(or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID)))
-      .run()
+      .returning({ notificationID: JobTable.notification_id })
+      .all()
       .pipe(Effect.orDie)
-    yield* SynchronizedRef.update(state.jobs, (jobs) => {
+    const removed = yield* SynchronizedRef.modify(state.jobs, (jobs) => {
+      let changed = false
       const next = new Map(jobs)
       for (const [id, job] of jobs) {
-        if (matchesSession(job, sessionID)) next.delete(id)
+        if (!matchesSession(job, sessionID)) continue
+        next.delete(id)
+        changed = true
       }
-      return next
+      return [changed, next]
     })
+    if (bus && (deleted.length > 0 || removed)) {
+      yield* bus.publish(BackgroundSettled, {}, { global: true }).pipe(Effect.asVoid)
+    }
     return cancelled.filter((info): info is Info => info !== undefined)
   })
 
@@ -816,9 +829,7 @@ export const make = Effect.gen(function* () {
   const unacknowledgedBackground: Interface["unacknowledgedBackground"] = SynchronizedRef.get(state.jobs).pipe(
     Effect.map((jobs) =>
       [...jobs.values()].flatMap((job) =>
-        job.isBackgrounded && !job.consumed && job.recovery
-          ? [{ id: job.info.id, recovery: job.recovery }]
-          : [],
+        job.isBackgrounded && !job.consumed && job.recovery ? [{ id: job.info.id, recovery: job.recovery }] : [],
       ),
     ),
     Effect.withSpan("Job.unacknowledgedBackground"),
@@ -898,8 +909,10 @@ export const make = Effect.gen(function* () {
     )
   })
 
-  const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")((notificationID) =>
-    SynchronizedRef.updateEffect(state.jobs, (jobs) =>
+  const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")(function* (
+    notificationID,
+  ) {
+    yield* SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
         yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie)
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
@@ -913,8 +926,9 @@ export const make = Effect.gen(function* () {
         next.delete(entry[0])
         return next
       }),
-    ),
-  )
+    )
+    if (bus) yield* bus.publish(BackgroundSettled, {}, { global: true }).pipe(Effect.asVoid)
+  })
 
   const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(id)

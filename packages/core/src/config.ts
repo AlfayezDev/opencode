@@ -7,6 +7,7 @@ import { isRecord } from "@opencode/util/record"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
 import { Context, Effect, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
+export { Event } from "@opencode/schema/config"
 import { App } from "./app.js"
 import { Credential } from "./credential.js"
 import { FlagResolve } from "./flag/resolve.js"
@@ -22,6 +23,7 @@ import { ConfigNormalize } from "./config/normalize.js"
 import { ConfigDiscovery } from "./config/discovery.js"
 import { ConfigWatch } from "./config/watch.js"
 import { ConfigIntegration } from "./config/integration.js"
+import { ProjectDocument } from "./config/local-acp.js"
 import { ManagedPolicy } from "./managed-policy.js"
 import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
@@ -200,19 +202,29 @@ export const layer = (options?: Options) =>
       const loadDocument = Effect.fnUntraced(function* (
         substitute: Parameters<typeof ConfigVariable.substitute>[0],
         path?: AbsolutePath,
+        options?: { readonly project?: boolean },
       ) {
         const text = yield* ConfigVariable.substitute(substitute)
         const source = substitute.type === "path" ? substitute.path : substitute.source
         const info = yield* parseInfo(text, source)
         if (!info) return
-        return new Document({ type: "document", ...(path ? { path } : {}), info })
+        const document = { type: "document" as const, ...(path ? { path } : {}), info }
+        return options?.project ? new ProjectDocument(document) : new Document(document)
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
+      const loadFile = Effect.fnUntraced(function* (
+        filepath: string,
+        references: Set<string>,
+        options?: { readonly project?: boolean },
+      ) {
         const text = yield* fs.readFileStringSafe(filepath)
         if (text === undefined) return
         references.add(filepath)
-        return yield* loadDocument({ type: "path", path: filepath, text, references }, AbsolutePath.make(filepath))
+        return yield* loadDocument(
+          { type: "path", path: filepath, text, references },
+          AbsolutePath.make(filepath),
+          options,
+        )
       })
 
       const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry, references: Set<string>) {
@@ -332,10 +344,14 @@ export const layer = (options?: Options) =>
         return document ? [document] : []
       })
 
-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
+      const loadDirectory = Effect.fnUntraced(function* (
+        directory: AbsolutePath,
+        references: Set<string>,
+        options?: { readonly project?: boolean },
+      ) {
         return [
           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
-            loadFile(path.join(directory, file), references),
+            loadFile(path.join(directory, file), references, options),
           ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
           new Directory({ type: "directory", path: directory }),
         ]
@@ -343,7 +359,9 @@ export const layer = (options?: Options) =>
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
         const references = new Set<string>()
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references)).pipe(
+        const direct = yield* Effect.forEach(sources.direct, (filepath) =>
+          loadFile(filepath, references, { project: true }),
+        ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
@@ -403,7 +421,7 @@ export const layer = (options?: Options) =>
           : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
-          (root) => loadDirectory(root.path, references),
+          (root) => loadDirectory(root.path, references, { project: true }),
         ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.flat()),

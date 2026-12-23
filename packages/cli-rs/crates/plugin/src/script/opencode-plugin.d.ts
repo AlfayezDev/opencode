@@ -1031,6 +1031,33 @@ declare module "opencode:plugin" {
 
   export type AbsolutePath = string
 
+  export type AcpBackendInfo = {
+    id: string
+    name: string
+    providerID: ProviderID
+  }
+
+  export type AcpExternalSession = {
+    sessionId: string
+    cwd: string
+    title?: string
+    updatedAt?: string
+  }
+
+  export type AcpExternalSessionList = {
+    supportsList: boolean
+    sessions: AcpExternalSession[]
+    nextCursor?: string
+    accountContext?: string
+  }
+
+  export type AcpOpenExternalResponse = {
+    session: SessionInfo
+    created: boolean
+    backendID: string
+    externalSessionId: string
+  }
+
   export type AgentColor = string
 
   export type AgentID = string
@@ -1476,6 +1503,11 @@ declare module "opencode:plugin" {
       codemode_vm?: boolean
       session_tools?: boolean
       all_flags?: boolean
+      antigravity?: boolean
+      acp_generate_text?: boolean
+      acp_external_sessions?: boolean
+      acp_mid_turn_steer?: boolean
+      acp_tool_batch_split?: boolean
       todo?: boolean
       media_blob?: boolean
       session_asset?: boolean
@@ -1608,6 +1640,11 @@ declare module "opencode:plugin" {
     options?: Record<string, unknown>
   }
 
+  export type ConfigProviderAcp = {
+    command: [string, ...string[]]
+    env?: Record<string, string>
+  }
+
   /** How to read the gateway's model list: `openai` reads model IDs, `openrouter` also limits, modalities, tool and reasoning support and prices, `litellm` reads LiteLLM's `/v1/model/info`. */
   export type ConfigProviderDiscoveryFormat = "openai" | "openrouter" | "litellm"
 
@@ -1616,6 +1653,7 @@ declare module "opencode:plugin" {
     name?: string
     env?: string[]
     package?: string
+    acp?: ConfigProviderAcp
     compatibility?: ProviderCompatibility
     settings?: ConfigProviderSettings
     headers?: Record<string, string>
@@ -4979,6 +5017,29 @@ declare module "opencode:plugin" {
       }) => Promise<void>
     }
     experimental: {
+      acp: {
+        backends: (input?: {
+          location?: { directory?: string }
+        }) => Promise<{
+          location: LocationPublicRef
+          data: AcpBackendInfo[]
+        }>
+        open: (input: {
+          backend: string
+          location?: { directory?: string }
+          sessionId: string
+          title?: string
+          accountContext?: string
+        }) => Promise<AcpOpenExternalResponse>
+        sessions: (input: {
+          backend: string
+          location?: { directory?: string }
+          cursor?: string
+        }) => Promise<{
+          location: LocationPublicRef
+          data: AcpExternalSessionList
+        }>
+      }
       artifacts: {
         create: (input: {
           location?: { directory?: string }

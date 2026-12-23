@@ -1117,6 +1117,524 @@ fn a_closed_go_upsell_is_freed() {
     assert_eq!(Rc::strong_count(&marker), 1);
 }
 
+#[test]
+fn fallback_selects_acp_models_in_catalog_order_and_keeps_explicit_selections() {
+    let dir = "/tmp/opencode/acp-fallback";
+    let agy = support::model("antigravity", "agy-1", "AGY 1");
+    let custom = support::model("custom-acp", "acp-1", "ACP 1");
+    let demo = support::model("demo", "demo-1", "Demo 1");
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(dir)),
+        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+        ("GET", "/api/config") => (
+            200,
+            json!([{
+                "type": "document",
+                "info": {
+                    "providers": {
+                        "custom-acp": { "acp": { "command": ["custom-acp"] } }
+                    }
+                }
+            }]),
+        ),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "custom-acp", "name": "Custom ACP", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(dir, json!([agy.clone(), custom.clone(), demo.clone()]))),
+        _ => support::base(seen, dir),
+    });
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount(100, 34, deps);
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || {
+        local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
+    }));
+    assert_eq!(local.current(), Some(Model::new("antigravity", "agy-1")));
+
+    // Explicit selection still picks another ACP model and records it in recent.
+    let explicit = Model::new("custom-acp", "acp-1");
+    local.set(&explicit, true);
+    assert_eq!(local.current(), Some(explicit));
+}
+
+#[test]
+fn fallback_selects_configured_acp_without_waiting_for_config() {
+    struct GatedConfigServer {
+        dir: String,
+        rx: tokio::sync::watch::Receiver<bool>,
+        fail_config: bool,
+    }
+    impl Transport for GatedConfigServer {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let dir = self.dir.clone();
+            let mut rx = self.rx.clone();
+            let fail_config = self.fail_config;
+            let method = request.method.to_owned();
+            let path = request.url.path().to_owned();
+            Box::pin(async move {
+                if method == "GET" && (path == "/api/event" || path == "/api/global/event") {
+                    let first = futures_util::stream::once(async {
+                        Ok(bytes::Bytes::from_static(
+                            b"data: {\"id\":\"evt_connected\",\"type\":\"server.connected\",\"data\":{}}\n\n",
+                        ))
+                    });
+                    return Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+                        body: Box::pin(futures_util::stream::StreamExt::chain(first, futures_util::stream::pending())),
+                    });
+                }
+                if method == "GET" && path == "/api/config" {
+                    let _ = rx.wait_for(|&open| open).await;
+                    if fail_config {
+                        return Ok(support::respond(503, &json!({ "message": "config unavailable" })));
+                    }
+                    let body = json!([{
+                        "type": "document",
+                        "info": { "providers": { "custom-acp": { "acp": { "command": ["custom-acp"] } } } }
+                    }]);
+                    return Ok(support::respond(200, &body));
+                }
+                let agy = support::model("antigravity", "agy-1", "AGY 1");
+                let custom = support::model("custom-acp", "acp-1", "ACP 1");
+                let demo = support::model("demo", "demo-1", "Demo 1");
+                let (status, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/location") => (200, support::location(&dir)),
+                    ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+                    ("GET", "/api/provider") => (
+                        200,
+                        support::list(
+                            &dir,
+                            json!([
+                                { "id": "custom-acp", "name": "Custom ACP", "activation": "enabled", "package": "" },
+                                { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                                { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                            ]),
+                        ),
+                    ),
+                    ("GET", "/api/model") => {
+                        (200, support::list(&dir, if fail_config { json!([]) } else { json!([custom, agy, demo]) }))
+                    }
+                    ("GET", "/api/agent") => (
+                        200,
+                        support::list(
+                            &dir,
+                            json!([{ "id": "build", "name": "Build", "mode": "primary", "permissions": [] }]),
+                        ),
+                    ),
+                    _ => (200, support::list(&dir, json!([]))),
+                };
+                Ok(support::respond(status, &body))
+            })
+        }
+    }
+
+    let dir = "/tmp/opencode/acp-gated-config".to_owned();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.clone().into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx, fail_config: false }))
+    };
+    let h = support::mount(100, 34, deps);
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || {
+        local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
+    }));
+    // Config has not arrived yet: cold-start fallback selects the first catalog model (custom-acp/acp-1) immediately.
+    assert_eq!(local.current(), Some(Model::new("custom-acp", "acp-1")));
+
+    let _ = tx.send(true);
+    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("custom-acp", "acp-1"))));
+
+    // With a recent preference, local.current() resolves immediately even while /api/config is still pending.
+    let (recent_tx, recent_rx) = tokio::sync::watch::channel(false);
+    let recent_home = opencode_util::temp::tempdir().unwrap();
+    let recent_paths = support::home_paths(recent_home.path());
+    std::fs::create_dir_all(&recent_paths.state).unwrap();
+    std::fs::write(
+        recent_paths.state.join("model.json"),
+        r#"{"recent":[{"providerID":"custom-acp","modelID":"acp-1"}],"favorite":[],"variant":{}}"#,
+    )
+    .unwrap();
+    let recent_roots = support::roots(recent_paths, "test");
+    let recent_deps = Deps {
+        directory: dir.clone().into(),
+        roots: recent_roots,
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx: recent_rx, fail_config: false }))
+    };
+    let recent_h = support::mount(100, 34, recent_deps);
+    let recent_local = recent_h.tui.local.clone();
+    assert!(recent_h.app.wait_until(WAIT, || recent_local.current() == Some(Model::new("custom-acp", "acp-1"))));
+    let _ = recent_tx.send(true);
+
+    // When /api/config exhausts retries, config_error is recorded and custom-acp is never silently selected.
+    let (fail_tx, fail_rx) = tokio::sync::watch::channel(true);
+    let _ = fail_tx;
+    let fail_home = opencode_util::temp::tempdir().unwrap();
+    let fail_deps = Deps {
+        directory: dir.clone().into(),
+        roots: support::roots(support::home_paths(fail_home.path()), "test"),
+        events: true,
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer { dir, rx: fail_rx, fail_config: true }))
+    };
+    let fail_h = support::mount(100, 34, fail_deps);
+    assert!(fail_h.app.wait_until(WAIT, || opencode_tui::features::location::config_error(&fail_h.tui).is_some()));
+    assert_eq!(fail_h.tui.local.current(), None);
+}
+
+#[test]
+fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_variant() {
+    let dir = "/tmp/opencode/acp-legacy-effort";
+    let agy = support::merge(
+        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+        json!({
+            "modelID": "gemini-3.5-pro-high",
+            "variants": [
+                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+            ]
+        }),
+    );
+    let demo = support::model("demo", "demo-1", "Demo 1");
+    let committed: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let committed_clone = committed.clone();
+    let submitted_clone = submitted.clone();
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(dir)),
+        ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(dir, json!([agy.clone(), demo.clone()]))),
+        ("GET", "/api/session/ses_legacy") => (
+            200,
+            json!({ "data": {
+                "id": "ses_legacy",
+                "projectID": "project",
+                "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 },
+                "location": { "directory": dir },
+                "agent": "build",
+                "model": { "providerID": "antigravity", "id": "gemini-3.5-pro-low" }
+            } }),
+        ),
+        ("GET", "/api/session/ses_wrong") => (
+            200,
+            json!({ "data": {
+                "id": "ses_wrong",
+                "projectID": "project",
+                "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 },
+                "location": { "directory": dir },
+                "agent": "build",
+                "model": { "providerID": "demo", "id": "gemini-3.5-pro-low" }
+            } }),
+        ),
+        ("POST", "/api/session/ses_legacy/model") => {
+            committed_clone.lock().unwrap().push(seen.body.clone());
+            (204, Value::Null)
+        }
+        ("POST", "/api/session/ses_legacy/prompt") => {
+            submitted_clone.lock().unwrap().push(seen.body.clone());
+            (200, json!({ "data": {} }))
+        }
+        _ => support::base(seen, dir),
+    });
+
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: support::session_route("ses_legacy"),
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount_on(
+        TestApp::new(100, 34),
+        deps,
+        opencode_tui::Args { prompt: Some("LEGACY_RS_SUBMIT".into()), ..Default::default() },
+    );
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || !submitted.lock().unwrap().is_empty()));
+    let sel = local.selection().unwrap();
+    assert_eq!(sel.model, Model::new("antigravity", "gemini-3.5-pro"));
+    assert_eq!(sel.variant.as_deref(), Some("low"));
+    assert!(committed.lock().unwrap().iter().any(|body| {
+        body["model"]["providerID"] == "antigravity"
+            && body["model"]["id"] == "gemini-3.5-pro"
+            && body["model"]["variant"] == "low"
+    }));
+
+    // Unrelated provider with the same legacy ID must NOT be resolved or accepted.
+    h.tui.navigate(support::session_route("ses_wrong"));
+    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("demo", "gemini-3.5-pro-low"))));
+    let wrong_choice = opencode_tui::prompt::metadata::Choice {
+        provider_id: "demo".into(),
+        model_id: "gemini-3.5-pro-low".into(),
+        variant: None,
+    };
+    let catalog = h
+        .tui
+        .data
+        .read(|state| opencode_tui::prompt::metadata::Catalog::read(state, &opencode_store::Location::new(dir)))
+        .unwrap();
+    assert!(!catalog.available(&wrong_choice));
+
+    // New-session startup (--model, config default, agent model, recent) also resolves legacy Antigravity effort IDs.
+    let new_dir = "/tmp/opencode/acp-legacy-new";
+    let new_agy = support::merge(
+        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+        json!({
+            "modelID": "gemini-3.5-pro-high",
+            "variants": [
+                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+            ]
+        }),
+    );
+    let new_demo = support::model("demo", "demo-1", "Demo 1");
+    let home_created: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let home_created_clone = home_created.clone();
+    let home_submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let home_submitted_clone = home_submitted.clone();
+    let flag_fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(new_dir)),
+        ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/agent") => (
+            200,
+            support::list(
+                new_dir,
+                json!([support::merge(
+                    support::agent("build", "primary", false),
+                    json!({ "model": { "providerID": "demo", "id": "demo-1" } }),
+                )]),
+            ),
+        ),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                new_dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(new_dir, json!([new_agy.clone(), new_demo.clone()]))),
+        ("POST", "/api/session") => {
+            home_created_clone.lock().unwrap().push(seen.body.clone());
+            let id = seen.body["id"].as_str().unwrap_or("ses_home_new");
+            (
+                200,
+                json!({ "data": {
+                    "id": id,
+                    "title": "Home",
+                    "projectID": "project",
+                    "cost": 0,
+                    "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                    "time": { "created": 1, "updated": 1 },
+                    "location": { "directory": new_dir },
+                    "agent": "build"
+                } }),
+            )
+        }
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/model") => {
+            home_created_clone.lock().unwrap().push(seen.body.clone());
+            (204, Value::Null)
+        }
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/agent") => (204, Value::Null),
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/prompt") => {
+            home_submitted_clone.lock().unwrap().push(seen.body.clone());
+            (200, json!({ "data": {} }))
+        }
+        _ => support::base(seen, new_dir),
+    });
+    let flag_home = opencode_util::temp::tempdir().unwrap();
+    let flag_deps = Deps {
+        directory: new_dir.into(),
+        roots: support::roots(support::home_paths(flag_home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(flag_fake))
+    };
+    let flag_h = support::mount_on(
+        TestApp::new(100, 34),
+        flag_deps,
+        opencode_tui::Args { model: Some("antigravity/gemini-3.5-pro-low".into()), ..Default::default() },
+    );
+    let flag_local = flag_h.tui.local.clone();
+    assert!(
+        flag_h.app.wait_until(WAIT, || {
+            flag_local.ready() && flag_local.catalog_ready() && flag_local.selection().is_some()
+        })
+    );
+    // Explicit --model beats conflicting agent.model (demo/demo-1).
+    let flag_sel = flag_local.selection().unwrap();
+    assert_eq!(flag_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
+    assert_eq!(flag_sel.variant.as_deref(), Some("low"));
+    // Manual Home effort switch low -> high actually updates selection AND submits variant: "high".
+    flag_local.set_variant(Some("high"));
+    assert_eq!(flag_local.variant().as_deref(), Some("high"));
+    flag_h.app.type_text("hi home");
+    flag_h.app.press("return");
+    assert!(
+        flag_h.app.wait_until(Duration::from_secs(3), || !home_submitted.lock().unwrap().is_empty()),
+        "no prompt submitted; created={:?}, screen={}",
+        home_created.lock().unwrap(),
+        flag_h.app.text(),
+    );
+    assert!(
+        home_created.lock().unwrap().iter().chain(home_submitted.lock().unwrap().iter()).any(|body| {
+            body["model"]["providerID"] == "antigravity"
+                && body["model"]["id"] == "gemini-3.5-pro"
+                && body["model"]["variant"] == "high"
+        }),
+        "expected model high in created={:?} submitted={:?}",
+        home_created.lock().unwrap(),
+        home_submitted.lock().unwrap(),
+    );
+
+    // Helper: mount Home with agent.model + optional saved variant preference and assert actual submitted model.
+    let run_home_submit = |agent_variant: &str, saved_pref: Option<&str>| -> Value {
+        let agy_m = support::merge(
+            support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+            json!({
+                "modelID": "gemini-3.5-pro-high",
+                "variants": [
+                    { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                    { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+                ]
+            }),
+        );
+        let agent_variant = agent_variant.to_owned();
+        let created: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let created_c = created.clone();
+        let submitted_c = submitted.clone();
+        let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/location") => (200, support::location(new_dir)),
+            ("GET", "/api/config") => (200, json!([])),
+            ("GET", "/api/agent") => (
+                200,
+                support::list(
+                    new_dir,
+                    json!([support::merge(
+                        support::agent("build", "primary", false),
+                        json!({ "model": { "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": agent_variant } }),
+                    )]),
+                ),
+            ),
+            ("GET", "/api/provider") => (
+                200,
+                support::list(
+                    new_dir,
+                    json!([{ "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" }]),
+                ),
+            ),
+            ("GET", "/api/model") => (200, support::list(new_dir, json!([agy_m.clone()]))),
+            ("POST", "/api/session") => {
+                created_c.lock().unwrap().push(seen.body.clone());
+                let id = seen.body["id"].as_str().unwrap_or("ses_var_test");
+                (
+                    200,
+                    json!({ "data": {
+                        "id": id,
+                        "title": "Home",
+                        "projectID": "project",
+                        "cost": 0,
+                        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                        "time": { "created": 1, "updated": 1 },
+                        "location": { "directory": new_dir },
+                        "agent": "build"
+                    } }),
+                )
+            }
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/model") => {
+                created_c.lock().unwrap().push(seen.body.clone());
+                (204, Value::Null)
+            }
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/agent") => (204, Value::Null),
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/prompt") => {
+                submitted_c.lock().unwrap().push(seen.body.clone());
+                (200, json!({ "data": {} }))
+            }
+            _ => support::base(seen, new_dir),
+        });
+        let home_dir = opencode_util::temp::tempdir().unwrap();
+        let home_paths = support::home_paths(home_dir.path());
+        if let Some(pref) = saved_pref {
+            std::fs::create_dir_all(&home_paths.state).unwrap();
+            std::fs::write(
+                home_paths.state.join("model.json"),
+                json!({ "recent": [], "favorite": [], "variant": { "antigravity/gemini-3.5-pro": pref } }).to_string(),
+            )
+            .unwrap();
+        }
+        let deps = Deps {
+            directory: new_dir.into(),
+            roots: support::roots(home_paths, "test"),
+            route: Route::Home,
+            ..support::deps(Arc::new(fake))
+        };
+        let h = support::mount_on(TestApp::new(100, 34), deps, opencode_tui::Args::default());
+        let local = h.tui.local.clone();
+        assert!(h.app.wait_until(WAIT, || local.ready() && local.catalog_ready() && local.selection().is_some()));
+        h.app.type_text("hello variant");
+        h.app.press("return");
+        assert!(h.app.wait_until(WAIT, || !submitted.lock().unwrap().is_empty()));
+        created
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(submitted.lock().unwrap().iter())
+            .find_map(|body| body.get("model").cloned())
+            .expect("expected submitted model")
+    };
+
+    // 1. Obsolete agent.model.variant is stripped on actual Home submission.
+    let obs_model = run_home_submit("obsolete", None);
+    assert_eq!(obs_model["providerID"], "antigravity");
+    assert_eq!(obs_model["id"], "gemini-3.5-pro");
+    assert!(obs_model.get("variant").is_none() || obs_model["variant"].is_null(), "got {obs_model}");
+
+    // 2. Saved preference "high" beats canonical agent.model default "low" on actual Home submission.
+    let high_model = run_home_submit("low", Some("high"));
+    assert_eq!(high_model, json!({ "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": "high" }));
+
+    // 3. Explicit saved preference "default" beats canonical agent.model default "low" on actual Home submission.
+    let def_model = run_home_submit("low", Some("default"));
+    assert_eq!(def_model["providerID"], "antigravity");
+    assert_eq!(def_model["id"], "gemini-3.5-pro");
+    assert!(def_model.get("variant").is_none() || def_model["variant"].is_null(), "got {def_model}");
+}
+
 fn assert_no_writes(fixture: &Server) {
     let seen = fixture.seen();
     assert!(seen.iter().all(|(method, _)| method == "GET"), "a dialog sent a mutating request: {seen:?}");

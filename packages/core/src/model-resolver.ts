@@ -1,5 +1,7 @@
 export * as ModelResolver from "./model-resolver.js"
 
+import { AcpBackend } from "./session/acp/backend.js"
+import { Flag } from "./flag.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import {
   ai,
@@ -159,6 +161,8 @@ export interface Interface {
   readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
   /** The model used when nothing is selected: the configured default, or the first available text model. */
   readonly fallback: () => Effect.Effect<Info | undefined>
+  /** Native AI SDK fallback for callers that cannot run ACP turns. */
+  readonly nativeFallback: () => Effect.Effect<Info | undefined>
   readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
   /** An enabled image model by ref, or undefined when no image model has that ref. */
   readonly resolveImage: (ref: Ref) => Effect.Effect<ImageModel | undefined, MediaError>
@@ -580,10 +584,12 @@ export const resolveModel = (
 export const hasPackage = (model: Info) => Boolean(model.package)
 
 /** Resolves catalog selections into runtime models for the current Location. */
-export const layer = Layer.effect(
+const resolverLayer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const providers = yield* Provider.Service
+    const backends = yield* AcpBackend.Service
+    const flags = yield* Effect.serviceOption(Flag.Service)
     const models = yield* Model.Service
     const integrations = yield* Integration.Service
     const identities = yield* Identity.Service
@@ -655,6 +661,14 @@ export const layer = Layer.effect(
       }
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
+      const backend = yield* backends.get(selected.providerID, flags, selected.package)
+      if (backend)
+        return yield* new ModelConfigurationError({
+          providerID: selected.providerID,
+          modelID: selected.id,
+          package: "",
+          detail: `${backend.name} is only available for direct session turns`,
+        })
       const { provider, credential, credentialID, runtimeInfo } = yield* prepare(selected, variant)
       // AI SDK packages read their own environment, so they keep their settings.
       const model = yield* fromCatalogModel(
@@ -698,18 +712,32 @@ export const layer = Layer.effect(
         dependencies,
       )
     })
+    const isAcp = (model: Info) => backends.has(model.providerID, flags, model.package)
     const fallback = Effect.fn("ModelResolver.fallback")(function* () {
       const model = yield* models.default()
-      if (model && hasPackage(model)) return model
-      return (yield* models.available()).find((model) => hasPackage(model) && Model.supportsText(model))
+      if (model && (hasPackage(model) || (yield* isAcp(model)))) return model
+      for (const candidate of yield* models.available()) {
+        if ((hasPackage(candidate) || (yield* isAcp(candidate))) && Model.supportsText(candidate)) return candidate
+      }
+      return undefined
+    })
+    // Stateless native AI SDK callers (e.g. Generate.text without an explicit model) cannot load ACP backends.
+    const nativeFallback = Effect.fn("ModelResolver.nativeFallback")(function* () {
+      const model = yield* models.default()
+      if (model && hasPackage(model) && !(yield* isAcp(model))) return model
+      for (const candidate of yield* models.available()) {
+        if (hasPackage(candidate) && !(yield* isAcp(candidate)) && Model.supportsText(candidate)) return candidate
+      }
+      return undefined
     })
     return Service.of({
       resolve: Effect.fn("ModelResolver.resolve")(function* (requested) {
-        const selected = requested ? yield* models.get(requested.providerID, requested.id) : yield* fallback()
+        const selected = requested ? yield* models.get(requested.providerID, requested.id) : yield* nativeFallback()
         if (!selected) return undefined
         return yield* load(selected, requested?.variant)
       }),
       fallback,
+      nativeFallback,
       resolveModel: load,
       resolveImage: Effect.fn("ModelResolver.resolveImage")(function* (ref) {
         return yield* loadMedia(ref, "image")
@@ -751,8 +779,10 @@ function withKeylessAuth(
   return keyless ? { ...model, settings: { ...model.settings, apiKey: false } } : model
 }
 
+export const layer = resolverLayer.pipe(Layer.provide(AcpBackend.layer()))
+
 export const node = makeLocationNode({
   service: Service,
-  layer,
-  deps: [Provider.node, Model.node, Integration.node, Identity.node, Npm.node, AISDK.node],
+  layer: resolverLayer,
+  deps: [AcpBackend.node, Flag.node, Provider.node, Model.node, Integration.node, Identity.node, Npm.node, AISDK.node],
 })

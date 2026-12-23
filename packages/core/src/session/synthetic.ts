@@ -21,6 +21,8 @@ export const make = (
     metadata?: Record<string, unknown>
     delivery?: SessionInbox.Delivery
     resume?: boolean
+    /** Background result of work the session started; only results start an ACP turn on their own. */
+    result?: boolean
   }) {
     const sessionID = input.sessionID
     const get = store
@@ -43,6 +45,7 @@ export const make = (
           }),
         },
         wake: input.resume === false ? undefined : true,
+        result: input.result === true && input.resume !== false,
       })
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new SyntheticConflictError({ sessionID, inputID: id })),

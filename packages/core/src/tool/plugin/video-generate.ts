@@ -204,6 +204,7 @@ export const track = Effect.fnUntraced(function* (input: {
     const info = (yield* input.jobs.wait({ id: input.videoID })).info
     if (!info || info.status === "running") return
     yield* input.sessions.synthetic({
+      result: true,
       id: input.notificationID,
       sessionID: input.sessionID,
       description: "Video generation",

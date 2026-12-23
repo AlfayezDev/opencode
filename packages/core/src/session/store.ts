@@ -7,8 +7,10 @@ import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
 import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema"
 import { Database } from "../database/database.js"
+import { KVTable } from "../kv/sql.js"
 import { ProjectTable } from "../project/sql.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { pendingKey } from "./acp/mapping.js"
 import { SessionHistory } from "./history.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
@@ -60,7 +62,10 @@ export interface Interface {
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
-  readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
+  readonly context: (
+    sessionID: Session.ID,
+    boundary?: SessionHistory.Boundary,
+  ) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   /** The model the Session's latest assistant message ran on, read without loading the message. */
   readonly lastModel: (sessionID: Session.ID) => Effect.Effect<Model.Ref | undefined>
   /**
@@ -245,7 +250,9 @@ const layer = Layer.effect(
           LiveText.overlay(LiveToolMetadata.overlay(message)),
         )
       }),
-      context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
+      context: Effect.fn("SessionStore.context")((sessionID, boundary = "latest") =>
+        SessionHistory.load(db, sessionID, boundary),
+      ),
       lastModel: Effect.fn("SessionStore.lastModel")(function* (sessionID) {
         const row = yield* db
           .select({ model: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.model')` })
@@ -349,6 +356,11 @@ const layer = Layer.effect(
       }),
       release: Effect.fn("SessionStore.release")(function* (sessionID) {
         yield* db
+          .delete(KVTable)
+          .where(eq(KVTable.key, pendingKey(sessionID)))
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
           .update(SessionTable)
           .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
           .where(eq(SessionTable.id, sessionID))
@@ -407,6 +419,12 @@ const layer = Layer.effect(
                 DELETE FROM ${JobTable}
                 WHERE status = 'running'
                   AND (session_id IN (SELECT id FROM dead_tree) OR child_session_id IN (SELECT id FROM dead_tree))
+              `)
+              // Nothing resumes the dead, so their pending ACP recovery markers go too.
+              yield* db.run(sql`
+                ${tree}
+                DELETE FROM ${KVTable}
+                WHERE ${KVTable.key} IN (SELECT 'acp:' || json_quote(id) || ':$pending' FROM dead_tree)
               `)
               return rows.map((row) => row.id)
             }),

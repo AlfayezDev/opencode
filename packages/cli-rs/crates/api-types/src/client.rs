@@ -2565,6 +2565,47 @@ pub fn experimental_config_update(input: &ExperimentalConfigUpdateInput) -> Call
     call
 }
 
+/// `GET /api/experimental/acp/backends` (`backends`)
+pub fn experimental_acp_backends(input: &ExperimentalAcpBackendsInput) -> Call<ExperimentalAcpBackendsOutput> {
+    let mut call =
+        Call::new("GET", "/api/experimental/acp/backends".to_owned(), Reply::Json, 200, &[400, 401, 403, 404]);
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call
+}
+
+/// `GET /api/experimental/acp/backends/:backend/sessions` (`sessions`)
+pub fn experimental_acp_sessions(input: &ExperimentalAcpSessionsInput) -> Call<ExperimentalAcpSessionsOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 503]);
+    call.path = format!("/api/experimental/acp/backends/{}/sessions", call.param(&input.backend));
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    if let Some(value) = &input.cursor {
+        call.query("cursor", value);
+    }
+    call
+}
+
+/// `POST /api/experimental/acp/backends/:backend/sessions/open` (`open`)
+pub fn experimental_acp_open(input: &ExperimentalAcpOpenInput) -> Call<ExperimentalAcpOpenOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 503]);
+    call.path = format!("/api/experimental/acp/backends/{}/sessions/open", call.param(&input.backend));
+    call.object();
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call.field("sessionId", &input.session_id);
+    if let Some(value) = &input.title {
+        call.field("title", value);
+    }
+    if let Some(value) = &input.account_context {
+        call.field("accountContext", value);
+    }
+    call
+}
+
 /// Builds a request from its operation name and JSON input, or returns `None` for an unknown operation.
 #[cfg(feature = "probe")]
 pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_json::Value>, String>> {
@@ -3846,6 +3887,27 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 shell: field(input, "shell")?,
                 agents: field(input, "agents")?,
                 experimental: field(input, "experimental")?,
+            })
+            .cast())
+        })()),
+        "experimental.acp.backends" => Some((|| {
+            Ok(experimental_acp_backends(&ExperimentalAcpBackendsInput { location: field(input, "location")? }).cast())
+        })()),
+        "experimental.acp.sessions" => Some((|| {
+            Ok(experimental_acp_sessions(&ExperimentalAcpSessionsInput {
+                backend: field(input, "backend")?,
+                location: field(input, "location")?,
+                cursor: field(input, "cursor")?,
+            })
+            .cast())
+        })()),
+        "experimental.acp.open" => Some((|| {
+            Ok(experimental_acp_open(&ExperimentalAcpOpenInput {
+                backend: field(input, "backend")?,
+                location: field(input, "location")?,
+                session_id: field(input, "sessionId")?,
+                title: field(input, "title")?,
+                account_context: field(input, "accountContext")?,
             })
             .cast())
         })()),

@@ -19814,12 +19814,460 @@
           "required": true
         }
       }
+    },
+    "/api/experimental/acp/backends": {
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "experimental.acp.backends",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Absolute path of the directory."
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AcpBackendInfo"
+                      }
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Return every ACP backend enabled for the selected location. Experimental: may change without compatibility guarantees.",
+        "summary": "List enabled ACP backends"
+      }
+    },
+    "/api/experimental/acp/backends/{backend}/sessions": {
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "experimental.acp.sessions",
+        "parameters": [
+          {
+            "name": "backend",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Absolute path of the directory."
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "Opaque pagination cursor returned by a previous session/list response."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/AcpExternalSessionList"
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "ProviderNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProviderNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Query an enabled ACP backend for saved sessions belonging to the selected location using standard ACP session/list. Experimental: may change without compatibility guarantees.",
+        "summary": "List external ACP sessions"
+      }
+    },
+    "/api/experimental/acp/backends/{backend}/sessions/open": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.acp.open",
+        "parameters": [
+          {
+            "name": "backend",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Absolute path of the directory."
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcpOpenExternalResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcpOpenExternalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "ProviderNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProviderNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Lazily bind an existing external ACP session ID to an OpenCode session in the selected location without spawning the ACP agent or falling back to session/new. Attaches without sending a prompt; the harness checks the session when you first continue it, and project matching depends on the harness. Reopening the same target reuses its OpenCode session. Experimental: may change without compatibility guarantees.",
+        "summary": "Attach an external ACP session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcpOpenExternalPayload"
+              }
+            }
+          },
+          "required": true
+        }
+      }
     }
   },
   "components": {
     "schemas": {
       "AbsolutePath": {
         "type": "string"
+      },
+      "AcpBackendInfo": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "providerID": {
+            "$ref": "#/components/schemas/Provider.ID"
+          }
+        },
+        "required": ["id", "name", "providerID"],
+        "additionalProperties": false
+      },
+      "AcpExternalSession": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": ["sessionId", "cwd"],
+        "additionalProperties": false
+      },
+      "AcpExternalSessionList": {
+        "type": "object",
+        "properties": {
+          "supportsList": {
+            "type": "boolean"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcpExternalSession"
+            }
+          },
+          "nextCursor": {
+            "type": "string"
+          },
+          "accountContext": {
+            "type": "string"
+          }
+        },
+        "required": ["supportsList", "sessions"],
+        "additionalProperties": false
+      },
+      "AcpOpenExternalPayload": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "accountContext": {
+            "type": "string"
+          }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+      },
+      "AcpOpenExternalResponse": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/Session.Info"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "backendID": {
+            "type": "string"
+          },
+          "externalSessionId": {
+            "type": "string"
+          }
+        },
+        "required": ["session", "created", "backendID", "externalSessionId"],
+        "additionalProperties": false
       },
       "Agent.Color": {
         "type": "string"
@@ -21681,6 +22129,21 @@
               "all_flags": {
                 "type": "boolean"
               },
+              "antigravity": {
+                "type": "boolean"
+              },
+              "acp_generate_text": {
+                "type": "boolean"
+              },
+              "acp_external_sessions": {
+                "type": "boolean"
+              },
+              "acp_mid_turn_steer": {
+                "type": "boolean"
+              },
+              "acp_tool_batch_split": {
+                "type": "boolean"
+              },
               "todo": {
                 "type": "boolean"
               },
@@ -22296,6 +22759,33 @@
         "required": ["package"],
         "additionalProperties": false
       },
+      "Config.Provider.Acp": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ],
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Executable and arguments used to launch an ACP agent over stdio."
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": ["command"],
+        "additionalProperties": false
+      },
       "Config.Provider.DiscoveryFormat": {
         "type": "string",
         "enum": ["openai", "openrouter", "litellm"],
@@ -22384,6 +22874,9 @@
           },
           "package": {
             "type": "string"
+          },
+          "acp": {
+            "$ref": "#/components/schemas/Config.Provider.Acp"
           },
           "compatibility": {
             "$ref": "#/components/schemas/Provider.Compatibility"
@@ -38237,6 +38730,9 @@
     {
       "name": "config",
       "description": "Location-scoped configuration routes."
+    },
+    {
+      "name": "experimental"
     }
   ]
 }
